@@ -1,0 +1,6 @@
+{
+  "name": "Game Macro",
+  "description": "Offline Android touch gesture recorder, macro timeline editor, and floating replay controls powered by AccessibilityService and Room.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

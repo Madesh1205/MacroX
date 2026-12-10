@@ -1,0 +1,109 @@
+package com.example.model
+
+import com.squareup.moshi.JsonClass
+import java.util.UUID
+
+@JsonClass(generateAdapter = true)
+data class TouchPoint(
+    val x: Float,
+    val y: Float,
+    val relativeTimeMs: Long
+)
+
+enum class GestureType {
+    TAP,
+    LONG_PRESS,
+    SWIPE
+}
+
+@JsonClass(generateAdapter = true)
+data class GestureStroke(
+    val id: String = UUID.randomUUID().toString(),
+    val fingerId: Int,
+    val startTimeMs: Long,
+    val durationMs: Long,
+    val points: List<TouchPoint>,
+    val gestureType: GestureType = GestureType.TAP
+) {
+    val endTimeMs: Long
+        get() = startTimeMs + durationMs.coerceAtLeast(1L)
+}
+
+enum class RepeatMode {
+    ONCE,
+    COUNT,
+    INFINITE
+}
+
+enum class RecordingMode {
+    OVERLAY_CAPTURE,
+    ACCESSIBILITY_MOTION
+}
+
+enum class MacroSortOption(val label: String) {
+    RECENT("Recent"),
+    NAME("Name"),
+    DURATION("Duration"),
+    GESTURE_COUNT("Actions")
+}
+
+@JsonClass(generateAdapter = true)
+data class MacroData(
+    val id: Long = 0L,
+    val name: String,
+    val description: String = "",
+    val strokes: List<GestureStroke> = emptyList(),
+    val recordedWidth: Int = 1080,
+    val recordedHeight: Int = 2400,
+    val recordedOrientation: Int = 1, // Configuration.ORIENTATION_PORTRAIT
+    val defaultSpeed: Float = 1.0f,
+    val repeatMode: RepeatMode = RepeatMode.ONCE,
+    val repeatCount: Int = 1,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val lastPlayedAt: Long? = null
+) {
+    val totalDurationMs: Long
+        get() = strokes.maxOfOrNull { it.endTimeMs } ?: 0L
+
+    val distinctFingerCount: Int
+        get() = strokes.map { it.fingerId }.distinct().size
+}
+
+data class FloatingButtonConfig(
+    val id: Long = 0L,
+    val macroId: Long?,
+    val label: String,
+    val colorArgb: Long = 0xFF9B5CFFL,
+    val sizeDp: Int = 60,
+    val alpha: Float = 0.90f,
+    val posX: Int = 60,
+    val posY: Int = 360,
+    val isEnabled: Boolean = true
+)
+
+data class AppSettings(
+    val defaultPlaybackSpeed: Float = 1.0f,
+    val defaultRepeatMode: RepeatMode = RepeatMode.ONCE,
+    val defaultRepeatCount: Int = 1,
+    val preferredRecordingMode: RecordingMode = RecordingMode.OVERLAY_CAPTURE,
+    val recordingCountdownSec: Int = 3,
+    val showTouchTrails: Boolean = true,
+    val volumeDownEmergencyStop: Boolean = true,
+    val defaultButtonColorArgb: Long = 0xFF9B5CFFL,
+    val defaultButtonSizeDp: Int = 60,
+    val defaultButtonAlpha: Float = 0.90f,
+    val floatingPanelCollapsedByDefault: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class MacroExportEnvelope(
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    val exportedAt: Long = System.currentTimeMillis(),
+    val app: String = "Game Macro",
+    val macros: List<MacroData>
+) {
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1
+    }
+}

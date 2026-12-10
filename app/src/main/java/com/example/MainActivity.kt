@@ -1,0 +1,420 @@
+package com.example
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.FiberManualRecord
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.permissions.PermissionsManager
+import com.example.playback.PlaybackState
+import com.example.ui.components.GameMacroBottomNavigation
+import com.example.ui.components.GameMacroNavigationRail
+import com.example.ui.components.NavDestinationItem
+import com.example.ui.components.SaveRecordedMacroDialog
+import com.example.ui.screens.EditorScreen
+import com.example.ui.screens.FloatingControlsScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.RecordingScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.GameMacroTheme
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.viewmodel.GameMacroViewModel
+
+private const val ROUTE_HOME = "home"
+private const val ROUTE_LIBRARY = "library"
+private const val ROUTE_RECORD = "record"
+private const val ROUTE_FLOATING = "floating"
+private const val ROUTE_SETTINGS = "settings"
+private const val ROUTE_EDITOR_PATTERN = "editor/{macroId}"
+private fun editorRoute(macroId: Long) = "editor/$macroId"
+
+private val TopNavDestinations = listOf(
+    NavDestinationItem(ROUTE_HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home),
+    NavDestinationItem(ROUTE_LIBRARY, "Library", Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen),
+    NavDestinationItem(ROUTE_RECORD, "Record", Icons.Filled.FiberManualRecord, Icons.Outlined.FiberManualRecord),
+    NavDestinationItem(ROUTE_FLOATING, "Floating", Icons.Filled.Layers, Icons.Outlined.Layers),
+    NavDestinationItem(ROUTE_SETTINGS, "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
+)
+
+class MainActivity : ComponentActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+        setContent {
+            GameMacroTheme {
+                GameMacroApp()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
+    companion object {
+        const val EXTRA_OPEN_SAVE_DIALOG = "extra_open_save_dialog"
+    }
+}
+
+@Composable
+fun GameMacroApp(
+    viewModel: GameMacroViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val navController = rememberNavController()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val allMacros by viewModel.allMacros.collectAsStateWithLifecycle()
+    val recentMacros by viewModel.recentMacros.collectAsStateWithLifecycle()
+    val filteredMacros by viewModel.filteredMacros.collectAsStateWithLifecycle()
+    val floatingButtons by viewModel.floatingButtons.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val permissionStatus by viewModel.permissionStatus.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
+    val isMacroOverlayActive by viewModel.isMacroOverlayActive.collectAsStateWithLifecycle()
+    val isRecordingOverlayActive by viewModel.isRecordingOverlayActive.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val sortOption by viewModel.sortOption.collectAsStateWithLifecycle()
+
+    var pendingExportMacroId by remember { mutableStateOf<Long?>(null) }
+
+    // Refresh permissions every time user returns from Android Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.snackbarEvents.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshPermissions()
+    }
+
+    val importJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importMacrosFromUri(uri)
+        }
+    }
+
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportMacrosToUri(uri, pendingExportMacroId)
+        }
+        pendingExportMacroId = null
+    }
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
+    val isTopLevelRoute = TopNavDestinations.any { it.route == currentRoute }
+
+    fun navigateTopLevel(route: String) {
+        if (currentRoute != route) {
+            navController.navigate(route) {
+                popUpTo(ROUTE_HOME) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg)
+    ) {
+        val useNavigationRail = maxWidth >= 600.dp
+
+        Scaffold(
+            containerColor = ObsidianBg,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                if (isTopLevelRoute && !useNavigationRail) {
+                    GameMacroBottomNavigation(
+                        items = TopNavDestinations,
+                        currentRoute = currentRoute,
+                        onSelect = { navigateTopLevel(it.route) }
+                    )
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isTopLevelRoute && useNavigationRail) {
+                    GameMacroNavigationRail(
+                        items = TopNavDestinations,
+                        currentRoute = currentRoute,
+                        onSelect = { navigateTopLevel(it.route) },
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = ROUTE_HOME,
+                        enterTransition = { fadeIn(animationSpec = tween(180)) },
+                        exitTransition = { fadeOut(animationSpec = tween(150)) }
+                    ) {
+                        composable(ROUTE_HOME) {
+                            HomeScreen(
+                                recentMacros = recentMacros,
+                                totalMacrosCount = allMacros.size,
+                                floatingButtonsCount = floatingButtons.size,
+                                permissionStatus = permissionStatus,
+                                compatibilityReport = viewModel.compatibilityReport,
+                                playbackState = playbackState,
+                                recordingState = recordingState,
+                                isMacroOverlayActive = isMacroOverlayActive,
+                                isRecordingOverlayActive = isRecordingOverlayActive,
+                                onStartRecordingClick = { navigateTopLevel(ROUTE_RECORD) },
+                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
+                                onPlayOrStopMacro = { macro ->
+                                    if (playbackState is PlaybackState.Playing &&
+                                        (playbackState as PlaybackState.Playing).macroId == macro.id
+                                    ) {
+                                        viewModel.stopAllPlayback()
+                                    } else {
+                                        viewModel.playMacro(macro)
+                                    }
+                                },
+                                onStopAllPlayback = viewModel::stopAllPlayback,
+                                onDismissPlaybackError = viewModel::dismissPlaybackError,
+                                onEditMacro = { id -> navController.navigate(editorRoute(id)) },
+                                onRenameMacro = viewModel::renameMacro,
+                                onDuplicateMacro = viewModel::duplicateMacro,
+                                onExportSingleJson = { macro ->
+                                    pendingExportMacroId = macro.id
+                                    val safeFile = macro.name.replace(Regex("[^A-Za-z0-9_-]"), "_").lowercase()
+                                    exportJsonLauncher.launch("${safeFile.ifBlank { "macro" }}.json")
+                                },
+                                onDeleteMacro = viewModel::deleteMacro,
+                                onNavigateToLibrary = { navigateTopLevel(ROUTE_LIBRARY) },
+                                onNavigateToFloating = { navigateTopLevel(ROUTE_FLOATING) },
+                                onNavigateToSettings = { navigateTopLevel(ROUTE_SETTINGS) },
+                                onCreateBlankMacro = {
+                                    viewModel.createBlankMacro("Custom Macro ${allMacros.size + 1}") { newId ->
+                                        navController.navigate(editorRoute(newId))
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(ROUTE_LIBRARY) {
+                            LibraryScreen(
+                                macros = filteredMacros,
+                                searchQuery = searchQuery,
+                                sortOption = sortOption,
+                                playbackState = playbackState,
+                                onSearchQueryChange = viewModel::updateSearchQuery,
+                                onSortOptionChange = viewModel::updateSortOption,
+                                onPlayOrStopMacro = { macro ->
+                                    if (playbackState is PlaybackState.Playing &&
+                                        (playbackState as PlaybackState.Playing).macroId == macro.id
+                                    ) {
+                                        viewModel.stopAllPlayback()
+                                    } else {
+                                        viewModel.playMacro(macro)
+                                    }
+                                },
+                                onStopAllPlayback = viewModel::stopAllPlayback,
+                                onDismissPlaybackError = viewModel::dismissPlaybackError,
+                                onEditMacro = { id -> navController.navigate(editorRoute(id)) },
+                                onRenameMacro = viewModel::renameMacro,
+                                onDuplicateMacro = viewModel::duplicateMacro,
+                                onDeleteMacro = viewModel::deleteMacro,
+                                onImportJson = {
+                                    importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                },
+                                onExportAllJson = {
+                                    pendingExportMacroId = null
+                                    exportJsonLauncher.launch("game_macros_backup.json")
+                                },
+                                onExportSingleJson = { macro ->
+                                    pendingExportMacroId = macro.id
+                                    val safeFile = macro.name.replace(Regex("[^A-Za-z0-9_-]"), "_").lowercase()
+                                    exportJsonLauncher.launch("${safeFile.ifBlank { "macro" }}.json")
+                                },
+                                onCreateBlankMacro = {
+                                    viewModel.createBlankMacro("Custom Macro ${allMacros.size + 1}") { newId ->
+                                        navController.navigate(editorRoute(newId))
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(ROUTE_RECORD) {
+                            RecordingScreen(
+                                preferredMode = settings.preferredRecordingMode,
+                                recordingState = recordingState,
+                                isRecordingOverlayActive = isRecordingOverlayActive,
+                                permissionStatus = permissionStatus,
+                                compatibilityReport = viewModel.compatibilityReport,
+                                onSelectPreferredMode = viewModel::setPreferredRecordingMode,
+                                onLaunchRecordingOverlay = { mode -> viewModel.startRecordingSession(mode) },
+                                onResumeOrStartRecording = viewModel::resumeOrStartRecordingInSession,
+                                onPauseRecording = viewModel::pauseRecordingInSession,
+                                onStopAndSaveRecording = viewModel::stopAndFinalizeRecordingInSession,
+                                onCancelRecording = viewModel::cancelRecordingInSession,
+                                onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
+                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) }
+                            )
+                        }
+
+                        composable(ROUTE_FLOATING) {
+                            FloatingControlsScreen(
+                                buttons = floatingButtons,
+                                macros = allMacros,
+                                settings = settings,
+                                permissionStatus = permissionStatus,
+                                isMacroOverlayActive = isMacroOverlayActive,
+                                onToggleMacroOverlay = viewModel::toggleMacroOverlay,
+                                onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
+                                onStopAllPlayback = viewModel::stopAllPlayback,
+                                onAddButton = viewModel::addFloatingButton,
+                                onUpdateButton = viewModel::updateFloatingButton,
+                                onDeleteButton = viewModel::deleteFloatingButton,
+                                onResetPositions = viewModel::resetFloatingButtonPositions,
+                                onUpdateCollapsedByDefault = viewModel::setPanelCollapsedByDefault
+                            )
+                        }
+
+                        composable(ROUTE_SETTINGS) {
+                            SettingsScreen(
+                                settings = settings,
+                                permissionStatus = permissionStatus,
+                                compatibilityReport = viewModel.compatibilityReport,
+                                isForegroundServiceActive = isMacroOverlayActive || isRecordingOverlayActive,
+                                onSetDefaultSpeed = viewModel::setDefaultSpeed,
+                                onSetDefaultRepeatMode = viewModel::setDefaultRepeatMode,
+                                onSetDefaultRepeatCount = viewModel::setDefaultRepeatCount,
+                                onSetPreferredRecordingMode = viewModel::setPreferredRecordingMode,
+                                onSetShowTouchTrails = viewModel::setShowTouchTrails,
+                                onSetVolumeDownStop = viewModel::setVolumeDownEmergencyStop,
+                                onSetDefaultButtonAppearance = viewModel::setDefaultButtonAppearance,
+                                onSetPanelCollapsedByDefault = viewModel::setPanelCollapsedByDefault,
+                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
+                                onRequestNotificationPermission = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        PermissionsManager.openAppNotificationSettings(context)
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(
+                            route = ROUTE_EDITOR_PATTERN,
+                            arguments = listOf(navArgument("macroId") { type = NavType.LongType })
+                        ) { entry ->
+                            val macroId = entry.arguments?.getLong("macroId") ?: -1L
+                            val macro by viewModel.observeMacro(macroId).collectAsStateWithLifecycle(initialValue = null)
+                            EditorScreen(
+                                macro = macro,
+                                onBack = { navController.popBackStack() },
+                                onSaveMacro = { updated -> viewModel.updateMacro(updated) },
+                                onPlayLiveMacro = { target -> viewModel.playMacro(target) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    recordingState.pendingSaveMacro?.let { pendingMacro ->
+        SaveRecordedMacroDialog(
+            macro = pendingMacro,
+            onSave = { name, openEditor ->
+                viewModel.savePendingRecordedMacro(name) { savedId ->
+                    if (openEditor) {
+                        navController.navigate(editorRoute(savedId))
+                    }
+                }
+            },
+            onDiscard = { viewModel.discardPendingRecordedMacro() }
+        )
+    }
+}
