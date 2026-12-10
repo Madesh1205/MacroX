@@ -113,7 +113,7 @@ fun HomeScreen(
             // 1. Top Bar: Wordmark + Small Icon + Settings Shortcut
             item {
                 GameMacroTopBar(
-                    title = "Game Macro",
+                    title = "MacroX",
                     showBrandLogo = true,
                     onSettingsClick = onNavigateToSettings
                 )

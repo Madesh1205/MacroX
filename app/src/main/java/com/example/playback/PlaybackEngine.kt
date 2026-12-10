@@ -76,7 +76,7 @@ class PlaybackEngine(
 
         if (!AccessibilityServiceBridge.isConnected.value) {
             _state.value = PlaybackState.Error(
-                "Accessibility Service is not active. Enable Game Macro Gesture Engine in Android Settings."
+                "Accessibility Service is not active. Enable MacroX Gesture Engine in Android Settings."
             )
             return
         }

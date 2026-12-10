@@ -308,7 +308,7 @@ fun GameMacroApp(
                                 },
                                 onExportAllJson = {
                                     pendingExportMacroId = null
-                                    exportJsonLauncher.launch("game_macros_backup.json")
+                                    exportJsonLauncher.launch("macrox_macros_backup.json")
                                 },
                                 onExportSingleJson = { macro ->
                                     pendingExportMacroId = macro.id

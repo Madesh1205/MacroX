@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Game Macro"
+rootProject.name = "MacroX"
 
 include(":app")

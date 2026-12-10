@@ -100,7 +100,7 @@ object PermissionsManager {
         val limitationDetails = if (supportsMotionApi) {
             "Android 14+ exposes AccessibilityService.onMotionEvent() with setMotionEventSources(SOURCE_TOUCHSCREEN) for OS-level multi-touch capture. By Android OS design, active motion capture intercepts touches rather than passively snooping underneath; switch to Pause or Overlay Touch Pad with Passthrough toggle whenever you need to navigate the game."
         } else {
-            "Android 10–13 (API 29–33) does not allow non-root apps to passively read touchscreen coordinates from other apps. Game Macro uses an interactive translucent Overlay Touch Pad positioned over your game so you can record accurate multi-touch coordinates and timing, then toggle Passthrough to control the game directly. Accessibility gesture playback works fully on this device."
+            "Android 10–13 (API 29–33) does not allow non-root apps to passively read touchscreen coordinates from other apps. MacroX uses an interactive translucent Overlay Touch Pad positioned over your game so you can record accurate multi-touch coordinates and timing, then toggle Passthrough to control the game directly. Accessibility gesture playback works fully on this device."
         }
 
         return DeviceCompatibilityReport(

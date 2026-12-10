@@ -60,7 +60,7 @@ object MacroJsonSerializer {
                     envelope.macros
                 } else {
                     val single = singleMacroAdapter.fromJson(trimmed)
-                        ?: throw IllegalArgumentException("Unrecognized Game Macro JSON structure.")
+                        ?: throw IllegalArgumentException("Unrecognized MacroX JSON structure.")
                     listOf(single)
                 }
             } catch (envelopeError: Exception) {

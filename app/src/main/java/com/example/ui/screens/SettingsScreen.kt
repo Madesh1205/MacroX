@@ -483,6 +483,13 @@ fun SettingsScreen(
             item {
                 SettingsSection(title = "About") {
                     SettingsRow(
+                        title = "Application",
+                        subtitle = "Offline touch gesture recorder & floating macro engine",
+                        valueText = "MacroX",
+                        valueColor = BrightPurple
+                    )
+                    SectionDivider()
+                    SettingsRow(
                         title = "App Version",
                         valueText = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         valueColor = TextPrimary

@@ -114,7 +114,7 @@ data class NavDestinationItem(
 
 @Composable
 fun GameMacroTopBar(
-    title: String = "Game Macro",
+    title: String = "MacroX",
     showBrandLogo: Boolean = true,
     onSettingsClick: (() -> Unit)? = null,
     trailingContent: (@Composable () -> Unit)? = null,
@@ -134,8 +134,8 @@ fun GameMacroTopBar(
         ) {
             if (showBrandLogo) {
                 Image(
-                    painter = painterResource(id = R.drawable.app_icon_gamemacro_1796880252098),
-                    contentDescription = "Game Macro icon",
+                    painter = painterResource(id = R.drawable.app_icon_macrox_1796911979916),
+                    contentDescription = "MacroX icon",
                     modifier = Modifier
                         .size(30.dp)
                         .clip(RoundedCornerShape(8.dp))
@@ -821,7 +821,7 @@ fun FloatingButtonPreview(
                             .background(ElectricPurple),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("GM", style = MaterialTheme.typography.labelSmall, color = TextPrimary, fontWeight = FontWeight.Bold)
+                        Text("MX", style = MaterialTheme.typography.labelSmall, color = TextPrimary, fontWeight = FontWeight.Bold)
                     }
                     if (!panelCollapsed) {
                         Text("Ready", style = MaterialTheme.typography.labelMedium, color = StatusSuccess)

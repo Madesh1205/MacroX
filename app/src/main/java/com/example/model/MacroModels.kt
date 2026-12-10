@@ -100,7 +100,7 @@ data class AppSettings(
 data class MacroExportEnvelope(
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     val exportedAt: Long = System.currentTimeMillis(),
-    val app: String = "Game Macro",
+    val app: String = "MacroX",
     val macros: List<MacroData>
 ) {
     companion object {

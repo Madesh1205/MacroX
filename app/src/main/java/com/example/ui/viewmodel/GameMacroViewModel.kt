@@ -281,7 +281,7 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         refreshPermissions()
         if (!_permissionStatus.value.isPlaybackReady) {
-            emitMessage("Enable Game Macro Gesture Engine in Accessibility Settings to replay macros.")
+            emitMessage("Enable MacroX Gesture Engine in Accessibility Settings to replay macros.")
             return
         }
         val (w, h) = currentScreenSize()

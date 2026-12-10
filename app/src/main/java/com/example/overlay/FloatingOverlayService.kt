@@ -340,7 +340,7 @@ class FloatingOverlayService : Service() {
         }
 
         val dragBadge = TextView(this).apply {
-            text = "GM"
+            text = "MX"
             setTextColor(Color.parseColor("#F5F2FA"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
@@ -618,7 +618,7 @@ class FloatingOverlayService : Service() {
         if (macroId == null || macro == null) {
             Toast.makeText(
                 this,
-                "Assign a saved macro to '${config.label.ifBlank { "button" }}' in Game Macro.",
+                "Assign a saved macro to '${config.label.ifBlank { "button" }}' in MacroX.",
                 Toast.LENGTH_SHORT
             ).show()
             return

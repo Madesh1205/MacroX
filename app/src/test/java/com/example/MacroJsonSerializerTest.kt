@@ -72,7 +72,7 @@ class MacroJsonSerializerTest {
             {
               "schemaVersion": 99,
               "exportedAt": 1700000000000,
-              "app": "Game Macro",
+              "app": "MacroX",
               "macros": [
                 {
                   "name": "Future Macro",
@@ -184,5 +184,28 @@ class MacroJsonSerializerTest {
         )
         val roundTrippedBtn = com.example.database.FloatingButtonEntity.fromDomain(originalBtn).toDomain()
         assertEquals(originalBtn, roundTrippedBtn)
+    }
+
+    @Test
+    fun `export writes MacroX app metadata while remaining backward-compatible with legacy Game Macro backups`() {
+        val macro = MacroData(
+            name = "Legacy Compatible",
+            strokes = listOf(
+                GestureStroke(
+                    id = "s1",
+                    fingerId = 0,
+                    startTimeMs = 0L,
+                    durationMs = 50L,
+                    points = listOf(TouchPoint(500f, 500f, 0L))
+                )
+            )
+        )
+        val exported = MacroJsonSerializer.exportSingleMacroToJson(macro)
+        assertTrue(exported.contains("\"app\": \"MacroX\""))
+
+        val legacyJson = exported.replace("\"app\": \"MacroX\"", "\"app\": \"Game Macro\"")
+        val imported = MacroJsonSerializer.importMacrosFromJson(legacyJson)
+        assertTrue(imported.isSuccess)
+        assertEquals("Legacy Compatible", imported.getOrThrow().first().name)
     }
 }

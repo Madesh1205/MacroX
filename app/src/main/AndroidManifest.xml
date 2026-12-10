@@ -51,7 +51,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Displays user-triggered floating macro trigger buttons and gesture recording toolbar over games." />
+                android:value="Displays MacroX user-triggered floating macro trigger buttons and gesture recording toolbar over games." />
         </service>
 
     </application>
