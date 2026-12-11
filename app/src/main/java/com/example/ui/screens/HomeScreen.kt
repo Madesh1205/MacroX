@@ -39,8 +39,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.model.MacroData
 import com.example.permissions.DeviceCompatibilityReport
 import com.example.permissions.PermissionStatus
@@ -321,7 +324,22 @@ fun HomeScreen(
                 }
             }
 
-            item { Spacer(Modifier.height(12.dp)) }
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp, bottom = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.brand_credit_short),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextMuted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("home_developer_credit")
+                    )
+                }
+            }
         }
     }
 

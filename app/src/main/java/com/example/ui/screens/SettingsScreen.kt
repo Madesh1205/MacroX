@@ -31,8 +31,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.R
 import com.example.model.AppSettings
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
@@ -51,6 +54,7 @@ import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.SurfaceDivider
 import com.example.ui.theme.SurfaceElevated
+import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import java.util.Locale
@@ -479,13 +483,13 @@ fun SettingsScreen(
                 }
             }
 
-            // 7. ABOUT
+            // 7. ABOUT MACROX
             item {
-                SettingsSection(title = "About") {
+                SettingsSection(title = stringResource(R.string.about_macrox_title)) {
                     SettingsRow(
-                        title = "Application",
+                        title = "App Name",
                         subtitle = "Offline touch gesture recorder & floating macro engine",
-                        valueText = "MacroX",
+                        valueText = stringResource(R.string.app_name),
                         valueColor = BrightPurple
                     )
                     SectionDivider()
@@ -493,6 +497,13 @@ fun SettingsScreen(
                         title = "App Version",
                         valueText = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         valueColor = TextPrimary
+                    )
+                    SectionDivider()
+                    SettingsRow(
+                        title = "Developer",
+                        subtitle = stringResource(R.string.brand_credit_crafted),
+                        valueText = stringResource(R.string.developer_name),
+                        valueColor = BrightPurple
                     )
                     SectionDivider()
                     SettingsRow(
@@ -507,6 +518,13 @@ fun SettingsScreen(
                         subtitle = "Macros and button layouts are stored on-device via Room SQLite and DataStore",
                         valueText = "Room DB",
                         valueColor = TextSecondary
+                    )
+                    SectionDivider()
+                    Text(
+                        text = stringResource(R.string.brand_tagline),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted,
+                        modifier = Modifier.testTag("about_madna_tagline")
                     )
                 }
             }
