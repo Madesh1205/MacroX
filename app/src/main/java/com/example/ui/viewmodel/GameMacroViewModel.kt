@@ -291,7 +291,8 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
             targetHeight = h,
             speedOverride = speedOverride,
             repeatModeOverride = repeatModeOverride,
-            repeatCountOverride = repeatCountOverride
+            repeatCountOverride = repeatCountOverride,
+            turboZeroGap = settings.value.turboZeroGapEnabled
         )
     }
 
@@ -308,7 +309,7 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         refreshPermissions()
         if (enable) {
             if (!_permissionStatus.value.overlayGranted) {
-                emitMessage("Grant overlay permission first to display floating macro buttons.")
+                emitMessage("Grant overlay permission first to launch the MacroX floating dock.")
                 return
             }
             val started = FloatingOverlayService.startMacroOverlay(
@@ -316,14 +317,19 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
                 startCollapsed = settings.value.floatingPanelCollapsedByDefault
             )
             if (started) {
-                emitMessage("Floating macro controls enabled.")
+                emitMessage("MacroX Floating Dock active — switch to your game.")
             } else {
-                emitMessage("Could not start floating controls service. Verify overlay permission.")
+                emitMessage("Could not start floating dock service. Verify overlay permission.")
             }
         } else {
+            playbackEngine.stopAll()
             FloatingOverlayService.stopMacroOverlay(appContext)
-            emitMessage("Floating macro controls stopped.")
+            emitMessage("Floating dock closed.")
         }
+    }
+
+    fun launchUnifiedDock() {
+        toggleMacroOverlay(enable = !isMacroOverlayActive.value)
     }
 
     fun addFloatingButton() {
@@ -409,6 +415,7 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Settings updates
     fun setDefaultSpeed(speed: Float) = viewModelScope.launch { settingsRepository.updateDefaultSpeed(speed) }
+    fun setTurboZeroGapEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepository.updateTurboZeroGapEnabled(enabled) }
     fun setDefaultRepeatMode(mode: RepeatMode) = viewModelScope.launch { settingsRepository.updateDefaultRepeatMode(mode) }
     fun setDefaultRepeatCount(count: Int) = viewModelScope.launch { settingsRepository.updateDefaultRepeatCount(count) }
     fun setPreferredRecordingMode(mode: RecordingMode) = viewModelScope.launch { settingsRepository.updatePreferredRecordingMode(mode) }

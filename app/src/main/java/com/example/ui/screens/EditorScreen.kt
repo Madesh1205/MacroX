@@ -30,8 +30,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -73,6 +71,7 @@ import com.example.model.MacroData
 import com.example.model.RepeatMode
 import com.example.model.TouchPoint
 import com.example.ui.components.MacroStatusCard
+import com.example.ui.components.MacroXIcons
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.TimelineTrack
 import com.example.ui.components.formatDuration
@@ -92,10 +91,18 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import com.example.playback.GestureScheduler
+import com.example.ui.theme.SurfaceElevated
+import kotlin.math.abs
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorScreen(
     macro: MacroData?,
+    turboZeroGapEnabled: Boolean,
+    onSetTurboZeroGap: (Boolean) -> Unit,
     onBack: () -> Unit,
     onSaveMacro: (MacroData) -> Unit,
     onPlayLiveMacro: (MacroData) -> Unit
@@ -183,7 +190,7 @@ fun EditorScreen(
                                 .padding(end = 12.dp)
                                 .testTag("editor_save_button")
                         ) {
-                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(MacroXIcons.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(5.dp))
                             Text("Save")
                         }
@@ -269,7 +276,7 @@ fun EditorScreen(
                                 modifier = Modifier.testTag("editor_preview_toggle_button")
                             ) {
                                 Icon(
-                                    imageVector = if (isPreviewPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    imageVector = if (isPreviewPlaying) MacroXIcons.Stop else Icons.Default.PlayArrow,
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
@@ -371,7 +378,7 @@ fun EditorScreen(
                     }
                 }
 
-                // 5. Playback Speed & Repeat Settings
+                // 5. Playback Speed, Turbo Zero-Gap & Repeat Settings
                 item {
                     MacroStatusCard(modifier = Modifier.fillMaxWidth()) {
                         Text("Playback & Repeat", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
@@ -387,21 +394,70 @@ fun EditorScreen(
                                 color = BrightPurple
                             )
                         }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            GestureScheduler.SPEED_PRESETS.forEach { preset ->
+                                val selected = abs(draft.defaultSpeed - preset) < 0.05f
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { draft = draft.copy(defaultSpeed = preset) },
+                                    label = { Text("${preset.roundToInt()}x", maxLines = 1) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = PurpleSubtle,
+                                        selectedLabelColor = BrightPurple
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
                         Slider(
-                            value = draft.defaultSpeed,
-                            onValueChange = {
-                                val snapped = (it * 4f).roundToInt() / 4f
-                                draft = draft.copy(defaultSpeed = snapped.coerceIn(0.25f, 4.0f))
+                            value = draft.defaultSpeed.coerceIn(GestureScheduler.MIN_SPEED, GestureScheduler.MAX_SPEED),
+                            onValueChange = { raw ->
+                                val snapped = if (raw < 2.0f) {
+                                    (raw * 4f).roundToInt() / 4f
+                                } else {
+                                    (raw * 2f).roundToInt() / 2f
+                                }
+                                draft = draft.copy(
+                                    defaultSpeed = snapped.coerceIn(GestureScheduler.MIN_SPEED, GestureScheduler.MAX_SPEED)
+                                )
                             },
-                            valueRange = 0.25f..4.0f,
-                            steps = 14,
+                            valueRange = GestureScheduler.MIN_SPEED..GestureScheduler.MAX_SPEED,
                             colors = SliderDefaults.colors(
                                 thumbColor = ElectricPurple,
                                 activeTrackColor = ElectricPurple,
                                 inactiveTrackColor = SurfaceDivider
                             )
                         )
-                        Spacer(Modifier.height(6.dp))
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = SurfaceDivider)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Turbo Zero-Gap Mode", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                                Text(
+                                    text = "Safely batches rapid sequential taps into one dispatch and removes loop cooldown. Actual game input speed depends on device/game touch sampling.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = turboZeroGapEnabled,
+                                onCheckedChange = onSetTurboZeroGap,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = TextPrimary,
+                                    checkedTrackColor = ElectricPurple,
+                                    uncheckedTrackColor = SurfaceElevated
+                                )
+                            )
+                        }
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = SurfaceDivider)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             RepeatMode.entries.forEach { mode ->
                                 FilterChip(
@@ -709,10 +765,16 @@ private fun SelectedGestureInspector(
         NudgeRow(
             label = "Start Delay",
             valueText = "${stroke.startTimeMs} ms",
-            onDecrease = {
+            onDecreaseLarge = {
                 onUpdateStroke(stroke.copy(startTimeMs = (stroke.startTimeMs - 50L).coerceAtLeast(0L)))
             },
-            onIncrease = {
+            onDecreaseFine = {
+                onUpdateStroke(stroke.copy(startTimeMs = (stroke.startTimeMs - 10L).coerceAtLeast(0L)))
+            },
+            onIncreaseFine = {
+                onUpdateStroke(stroke.copy(startTimeMs = stroke.startTimeMs + 10L))
+            },
+            onIncreaseLarge = {
                 onUpdateStroke(stroke.copy(startTimeMs = stroke.startTimeMs + 50L))
             }
         )
@@ -722,11 +784,19 @@ private fun SelectedGestureInspector(
         NudgeRow(
             label = "Gesture Duration",
             valueText = "${stroke.durationMs} ms",
-            onDecrease = {
-                val nextDur = (stroke.durationMs - 50L).coerceAtLeast(20L)
+            onDecreaseLarge = {
+                val nextDur = (stroke.durationMs - 50L).coerceAtLeast(5L)
                 onUpdateStroke(stroke.copy(durationMs = nextDur))
             },
-            onIncrease = {
+            onDecreaseFine = {
+                val nextDur = (stroke.durationMs - 10L).coerceAtLeast(5L)
+                onUpdateStroke(stroke.copy(durationMs = nextDur))
+            },
+            onIncreaseFine = {
+                val nextDur = (stroke.durationMs + 10L).coerceAtMost(60_000L)
+                onUpdateStroke(stroke.copy(durationMs = nextDur))
+            },
+            onIncreaseLarge = {
                 val nextDur = (stroke.durationMs + 50L).coerceAtMost(60_000L)
                 onUpdateStroke(stroke.copy(durationMs = nextDur))
             }
@@ -760,31 +830,52 @@ private fun SelectedGestureInspector(
 private fun NudgeRow(
     label: String,
     valueText: String,
-    onDecrease: () -> Unit,
-    onIncrease: () -> Unit
+    onDecreaseLarge: () -> Unit,
+    onDecreaseFine: () -> Unit,
+    onIncreaseFine: () -> Unit,
+    onIncreaseLarge: () -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
             Text(label, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             Text(valueText, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             OutlinedButton(
-                onClick = onDecrease,
+                onClick = onDecreaseLarge,
                 border = BorderStroke(1.dp, SurfaceDivider),
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) { Text("-50ms", color = TextPrimary) }
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text("-50ms", color = TextPrimary, style = MaterialTheme.typography.labelMedium) }
             OutlinedButton(
-                onClick = onIncrease,
+                onClick = onDecreaseFine,
                 border = BorderStroke(1.dp, SurfaceDivider),
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) { Text("+50ms", color = TextPrimary) }
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text("-10ms", color = BrightPurple, style = MaterialTheme.typography.labelMedium) }
+            OutlinedButton(
+                onClick = onIncreaseFine,
+                border = BorderStroke(1.dp, SurfaceDivider),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text("+10ms", color = BrightPurple, style = MaterialTheme.typography.labelMedium) }
+            OutlinedButton(
+                onClick = onIncreaseLarge,
+                border = BorderStroke(1.dp, SurfaceDivider),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text("+50ms", color = TextPrimary, style = MaterialTheme.typography.labelMedium) }
         }
     }
 }

@@ -34,17 +34,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -568,7 +562,7 @@ fun MacroListItem(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        imageVector = if (isPlaying) MacroXIcons.Stop else Icons.Default.PlayArrow,
                         contentDescription = if (isPlaying) "Stop ${macro.name}" else "Play ${macro.name}",
                         tint = TextPrimary,
                         modifier = Modifier.size(20.dp)
@@ -620,21 +614,21 @@ fun MacroListItem(
                         onRename?.let {
                             DropdownMenuItem(
                                 text = { Text("Rename", color = TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, contentDescription = null, tint = TextSecondary) },
+                                leadingIcon = { Icon(MacroXIcons.RenameOutline, contentDescription = null, tint = TextSecondary) },
                                 onClick = { menuExpanded = false; it() }
                             )
                         }
                         onDuplicate?.let {
                             DropdownMenuItem(
                                 text = { Text("Duplicate", color = TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = TextSecondary) },
+                                leadingIcon = { Icon(MacroXIcons.ContentCopy, contentDescription = null, tint = TextSecondary) },
                                 onClick = { menuExpanded = false; it() }
                             )
                         }
                         onExport?.let {
                             DropdownMenuItem(
                                 text = { Text("Export JSON", color = TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.FileDownload, contentDescription = null, tint = TextSecondary) },
+                                leadingIcon = { Icon(MacroXIcons.FileDownload, contentDescription = null, tint = TextSecondary) },
                                 onClick = { menuExpanded = false; it() }
                             )
                         }
@@ -706,7 +700,7 @@ fun PlaybackControlBar(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             modifier = Modifier.testTag("banner_stop_all_button")
                         ) {
-                            Icon(Icons.Default.Stop, contentDescription = "Stop All", modifier = Modifier.size(16.dp))
+                            Icon(MacroXIcons.Stop, contentDescription = "Stop All", modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Stop All", style = MaterialTheme.typography.labelLarge)
                         }
@@ -725,7 +719,7 @@ fun PlaybackControlBar(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.WarningAmber, contentDescription = null, tint = StatusWarning)
+                        Icon(MacroXIcons.WarningAmber, contentDescription = null, tint = StatusWarning)
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Playback Interrupted", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
@@ -747,7 +741,7 @@ fun PlaybackControlBar(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = StatusError)
+                        Icon(MacroXIcons.ErrorOutline, contentDescription = null, tint = StatusError)
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Playback Error", style = MaterialTheme.typography.titleSmall, color = StatusError)

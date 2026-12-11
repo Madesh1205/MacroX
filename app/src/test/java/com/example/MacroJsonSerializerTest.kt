@@ -208,4 +208,26 @@ class MacroJsonSerializerTest {
         assertTrue(imported.isSuccess)
         assertEquals("Legacy Compatible", imported.getOrThrow().first().name)
     }
+
+    @Test
+    fun `export and import preserves 20x high-speed macros without clamping to 4x`() {
+        val fastMacro = MacroData(
+            name = "20x Emote Burst",
+            strokes = listOf(
+                GestureStroke(
+                    id = "e1",
+                    fingerId = 0,
+                    startTimeMs = 0L,
+                    durationMs = 30L,
+                    points = listOf(TouchPoint(800f, 400f, 0L))
+                )
+            ),
+            defaultSpeed = 20.0f,
+            repeatMode = RepeatMode.INFINITE
+        )
+        val json = MacroJsonSerializer.exportSingleMacroToJson(fastMacro)
+        val imported = MacroJsonSerializer.importMacrosFromJson(json)
+        assertTrue(imported.isSuccess)
+        assertEquals(20.0f, imported.getOrThrow().first().defaultSpeed, 0.001f)
+    }
 }

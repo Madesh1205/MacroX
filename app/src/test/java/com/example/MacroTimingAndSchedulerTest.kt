@@ -203,4 +203,220 @@ class MacroTimingAndSchedulerTest {
         assertTrue(scaled.x.isFinite() && scaled.x >= 1f && scaled.x <= 1079f)
         assertTrue(scaled.y.isFinite() && scaled.y >= 1f && scaled.y <= 2399f)
     }
+
+    @Test
+    fun `playback speed 20x scales delays and respects Turbo 4ms vs Standard 10ms duration floors`() {
+        val macro = MacroData(
+            name = "Emote Combo",
+            strokes = listOf(
+                GestureStroke(
+                    id = "open_wheel",
+                    fingerId = 0,
+                    startTimeMs = 0L,
+                    durationMs = 40L,
+                    points = listOf(TouchPoint(900f, 300f, 0L))
+                ),
+                GestureStroke(
+                    id = "pick_emote",
+                    fingerId = 0,
+                    startTimeMs = 400L,
+                    durationMs = 40L,
+                    points = listOf(TouchPoint(700f, 500f, 0L))
+                )
+            ),
+            recordedWidth = 1080,
+            recordedHeight = 2400
+        )
+
+        val standardRes = GestureScheduler.planPlayback(
+            macro = macro,
+            speedMultiplier = 20.0f,
+            turboZeroGap = false
+        )
+        assertTrue(standardRes is PlaybackPlanResult.Valid)
+        val standardPlan = (standardRes as PlaybackPlanResult.Valid).plan
+        assertEquals(2, standardPlan.batches.size)
+        assertEquals(GestureScheduler.MIN_STROKE_DURATION_MS, standardPlan.batches[0].strokes[0].durationMs)
+        assertEquals(GestureScheduler.MIN_STROKE_DURATION_MS, standardPlan.batches[1].strokes[0].durationMs)
+        // 400ms / 20 = 20ms start; stroke 1 ends at 10ms -> delay = 10ms
+        assertEquals(10L, standardPlan.batches[1].delayBeforeBatchMs)
+
+        val turboRes = GestureScheduler.planPlayback(
+            macro = macro,
+            speedMultiplier = 20.0f,
+            turboZeroGap = true
+        )
+        assertTrue(turboRes is PlaybackPlanResult.Valid)
+        val turboPlan = (turboRes as PlaybackPlanResult.Valid).plan
+        assertTrue(turboPlan.turboZeroGapApplied)
+        // Rapid sequential taps combine into 1 single-IPC dispatch batch in Turbo mode
+        assertEquals(1, turboPlan.batches.size)
+        assertEquals(2, turboPlan.batches[0].strokes.size)
+        assertEquals(GestureScheduler.TURBO_MIN_STROKE_DURATION_MS, turboPlan.batches[0].strokes[0].durationMs)
+        assertEquals(GestureScheduler.TURBO_MIN_STROKE_DURATION_MS, turboPlan.batches[0].strokes[1].durationMs)
+        assertEquals(0L, turboPlan.batches[0].strokes[0].relativeStartTimeMs)
+        assertEquals(20L, turboPlan.batches[0].strokes[1].relativeStartTimeMs)
+    }
+
+    @Test
+    fun `same-finger rapid sequential taps never overlap at 20x speed`() {
+        // Two sequential taps on finger 0 separated by 5ms in recording: at 20x speed both would
+        // scale to startTime 0ms/0ms unless same-finger overlap prevention nudges tap 2 past tap 1.
+        val macro = MacroData(
+            name = "Rapid Same Finger",
+            strokes = listOf(
+                GestureStroke(
+                    id = "tap1",
+                    fingerId = 0,
+                    startTimeMs = 0L,
+                    durationMs = 40L,
+                    points = listOf(TouchPoint(500f, 500f, 0L))
+                ),
+                GestureStroke(
+                    id = "tap2",
+                    fingerId = 0,
+                    startTimeMs = 45L,
+                    durationMs = 40L,
+                    points = listOf(TouchPoint(520f, 520f, 0L))
+                ),
+                GestureStroke(
+                    id = "tap3",
+                    fingerId = 0,
+                    startTimeMs = 90L,
+                    durationMs = 40L,
+                    points = listOf(TouchPoint(540f, 540f, 0L))
+                )
+            )
+        )
+
+        val result = GestureScheduler.planPlayback(
+            macro = macro,
+            speedMultiplier = 20.0f,
+            turboZeroGap = true
+        )
+        assertTrue(result is PlaybackPlanResult.Valid)
+        val plan = (result as PlaybackPlanResult.Valid).plan
+        assertEquals(1, plan.batches.size)
+
+        val strokes = plan.batches[0].strokes
+        assertEquals(3, strokes.size)
+        for (i in 1 until strokes.size) {
+            val prev = strokes[i - 1]
+            val curr = strokes[i]
+            val prevEnd = prev.relativeStartTimeMs + prev.durationMs
+            assertTrue(
+                "Same-finger stroke $i (${curr.relativeStartTimeMs}ms) overlapped previous end (${prevEnd}ms)",
+                curr.relativeStartTimeMs >= prevEnd + GestureScheduler.SAME_FINGER_SAFE_GAP_MS
+            )
+        }
+    }
+
+    @Test
+    fun `turbo mode splits sequential strokes safely across batches when exceeding Android max stroke count`() {
+        // 15 sequential rapid taps with maxSimultaneousStrokes = 10 should safely produce 2 batches (10 + 5)
+        val strokes = (0 until 15).map { idx ->
+            GestureStroke(
+                id = "t$idx",
+                fingerId = idx % 2,
+                startTimeMs = idx * 60L,
+                durationMs = 20L,
+                points = listOf(TouchPoint(200f + idx * 10f, 400f, 0L))
+            )
+        }
+        val macro = MacroData(name = "15 Tap Burst", strokes = strokes)
+
+        val result = GestureScheduler.planPlayback(
+            macro = macro,
+            speedMultiplier = 10.0f,
+            maxSimultaneousStrokes = 10,
+            turboZeroGap = true
+        )
+        assertTrue(result is PlaybackPlanResult.Valid)
+        val plan = (result as PlaybackPlanResult.Valid).plan
+        assertEquals(2, plan.batches.size)
+        assertEquals(10, plan.batches[0].strokes.size)
+        assertEquals(5, plan.batches[1].strokes.size)
+        assertTrue(plan.batches.all { it.strokes.size <= 10 })
+    }
+
+    @Test
+    fun `turbo mode falls back to separate sequential batches when span or gap exceeds safe batch limits`() {
+        // Long combo with 2 taps separated by 2000ms (> TURBO_BATCH_WINDOW_MS) plus long hold
+        val macro = MacroData(
+            name = "Long Mixed Combo",
+            strokes = listOf(
+                GestureStroke(
+                    id = "s1",
+                    fingerId = 0,
+                    startTimeMs = 0L,
+                    durationMs = 1200L,
+                    points = listOf(TouchPoint(200f, 200f, 0L))
+                ),
+                GestureStroke(
+                    id = "s2",
+                    fingerId = 1,
+                    startTimeMs = 1300L,
+                    durationMs = 500L,
+                    points = listOf(TouchPoint(400f, 400f, 0L))
+                ),
+                GestureStroke(
+                    id = "s3",
+                    fingerId = 0,
+                    startTimeMs = 3000L,
+                    durationMs = 100L,
+                    points = listOf(TouchPoint(600f, 600f, 0L))
+                )
+            )
+        )
+
+        val result = GestureScheduler.planPlayback(
+            macro = macro,
+            speedMultiplier = 1.0f,
+            maxGestureDurationMs = 60_000L,
+            turboZeroGap = true
+        )
+        assertTrue(result is PlaybackPlanResult.Valid)
+        val plan = (result as PlaybackPlanResult.Valid).plan
+        // s1 (0..1200) + s2 (1300..1800) would span 1800ms > TURBO_MAX_BATCH_SPAN_MS (1500ms),
+        // and s3 has a 1200ms gap > TURBO_BATCH_WINDOW_MS (350ms), so all 3 safely fall back into separate batches.
+        assertEquals(3, plan.batches.size)
+    }
+
+    @Test
+    fun `multi-touch finger identity and simultaneous overlap are preserved in Turbo mode`() {
+        val macro = MacroData(
+            name = "2-Finger Emote",
+            strokes = listOf(
+                GestureStroke(
+                    id = "f0",
+                    fingerId = 0,
+                    startTimeMs = 0L,
+                    durationMs = 200L,
+                    points = listOf(TouchPoint(100f, 500f, 0L), TouchPoint(100f, 500f, 200L))
+                ),
+                GestureStroke(
+                    id = "f1",
+                    fingerId = 1,
+                    startTimeMs = 100L,
+                    durationMs = 100L,
+                    points = listOf(TouchPoint(900f, 500f, 0L))
+                )
+            )
+        )
+
+        val result = GestureScheduler.planPlayback(
+            macro = macro,
+            speedMultiplier = 10.0f,
+            turboZeroGap = true
+        )
+        assertTrue(result is PlaybackPlanResult.Valid)
+        val plan = (result as PlaybackPlanResult.Valid).plan
+        assertEquals(1, plan.batches.size)
+        val batch = plan.batches[0]
+        assertEquals(2, batch.strokes.size)
+        assertEquals(0, batch.strokes[0].fingerId)
+        assertEquals(1, batch.strokes[1].fingerId)
+        assertEquals(0L, batch.strokes[0].relativeStartTimeMs)
+        assertEquals(10L, batch.strokes[1].relativeStartTimeMs)
+    }
 }

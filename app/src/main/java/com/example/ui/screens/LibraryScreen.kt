@@ -17,13 +17,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.FileDownload
-import androidx.compose.material.icons.filled.FileUpload
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -48,6 +44,7 @@ import com.example.playback.PlaybackState
 import com.example.ui.components.ConfirmationDialog
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.MacroListItem
+import com.example.ui.components.MacroXIcons
 import com.example.ui.components.PlaybackControlBar
 import com.example.ui.components.RenameMacroDialog
 import com.example.ui.components.SecondaryButton
@@ -190,7 +187,7 @@ fun LibraryScreen(
                     Box {
                         SecondaryButton(
                             text = "Sort: ${sortOption.label}",
-                            icon = Icons.AutoMirrored.Filled.Sort,
+                            icon = MacroXIcons.Sort,
                             accentColor = TextPrimary,
                             onClick = { sortMenuExpanded = true },
                             modifier = Modifier.testTag("library_sort_menu_button")
@@ -232,7 +229,7 @@ fun LibraryScreen(
 
                     SecondaryButton(
                         text = "Import",
-                        icon = Icons.Default.FileUpload,
+                        icon = MacroXIcons.FileUpload,
                         accentColor = TextPrimary,
                         onClick = onImportJson,
                         modifier = Modifier.testTag("library_import_json_button")
@@ -240,7 +237,7 @@ fun LibraryScreen(
 
                     SecondaryButton(
                         text = "Export",
-                        icon = Icons.Default.FileDownload,
+                        icon = MacroXIcons.FileDownload,
                         accentColor = BrightPurple,
                         enabled = macros.isNotEmpty(),
                         onClick = onExportAllJson,
@@ -253,7 +250,7 @@ fun LibraryScreen(
             if (macros.isEmpty()) {
                 item {
                     EmptyStateView(
-                        icon = Icons.Default.FolderOpen,
+                        icon = MacroXIcons.FolderOpenFilled,
                         title = if (searchQuery.isBlank()) "Your library is empty" else "No matching macros",
                         description = if (searchQuery.isBlank()) {
                             "Record touch gestures from the Record tab, import a JSON backup, or compose a sequence manually."

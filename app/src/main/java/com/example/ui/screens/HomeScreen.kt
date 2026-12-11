@@ -17,15 +17,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.FiberManualRecord
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,9 +42,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.AppSettings
 import com.example.model.MacroData
 import com.example.permissions.DeviceCompatibilityReport
 import com.example.permissions.PermissionStatus
+import com.example.playback.GestureScheduler
 import com.example.playback.PlaybackState
 import com.example.recording.RecordingSessionState
 import com.example.ui.components.ConfirmationDialog
@@ -54,34 +54,44 @@ import com.example.ui.components.EmptyStateView
 import com.example.ui.components.GameMacroTopBar
 import com.example.ui.components.MacroListItem
 import com.example.ui.components.MacroStatusCard
+import com.example.ui.components.MacroXIcons
 import com.example.ui.components.PermissionStatusRow
 import com.example.ui.components.PlaybackControlBar
 import com.example.ui.components.PrimaryPurpleButton
 import com.example.ui.components.RecordingIndicator
 import com.example.ui.components.RenameMacroDialog
+import com.example.ui.components.SecondaryButton
 import com.example.ui.theme.BrightPurple
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.PurpleSubtle
+import com.example.ui.theme.StatusError
 import com.example.ui.theme.SurfaceDivider
+import com.example.ui.theme.SurfaceElevated
 import com.example.ui.theme.SurfacePrimary
 import com.example.ui.theme.SurfaceSecondary
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun HomeScreen(
     recentMacros: List<MacroData>,
     totalMacrosCount: Int,
     floatingButtonsCount: Int,
+    settings: AppSettings,
     permissionStatus: PermissionStatus,
     compatibilityReport: DeviceCompatibilityReport,
     playbackState: PlaybackState,
     recordingState: RecordingSessionState,
     isMacroOverlayActive: Boolean,
     isRecordingOverlayActive: Boolean,
+    onLaunchUnifiedDock: () -> Unit,
     onStartRecordingClick: () -> Unit,
+    onSetDefaultSpeed: (Float) -> Unit,
+    onSetTurboZeroGap: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onPlayOrStopMacro: (MacroData) -> Unit,
@@ -111,7 +121,7 @@ fun HomeScreen(
                 .fillMaxSize()
                 .widthIn(max = 720.dp),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // 1. Top Bar: Wordmark + Small Icon + Settings Shortcut
             item {
@@ -122,23 +132,7 @@ fun HomeScreen(
                 )
             }
 
-            // 2. Main Welcome Heading
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "Welcome back",
-                        style = MaterialTheme.typography.displaySmall,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "Your gaming automation workspace.",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = TextSecondary
-                    )
-                }
-            }
-
-            // 3. Active Playback / Error Control Bar
+            // 2. Active Playback / Error Control Bar
             item {
                 PlaybackControlBar(
                     playbackState = playbackState,
@@ -147,12 +141,12 @@ fun HomeScreen(
                 )
             }
 
-            // 4. Recording & System Status Card + Primary Purple CTA
+            // 3. Unified Gaming Dock Hero Card (1-Tap Launch + Inline Record + Permissions)
             item {
                 MacroStatusCard(
                     modifier = Modifier.fillMaxWidth(),
                     containerColor = SurfacePrimary,
-                    borderColor = SurfaceDivider
+                    borderColor = if (isMacroOverlayActive) ElectricPurple.copy(alpha = 0.75f) else SurfaceDivider
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -161,26 +155,48 @@ fun HomeScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Recording Engine",
-                                style = MaterialTheme.typography.titleMedium,
+                                text = "Unified Gaming Dock",
+                                style = MaterialTheme.typography.titleLarge,
                                 color = TextPrimary
                             )
                             Text(
-                                text = if (compatibilityReport.supportsAccessibilityMotionCapture) {
-                                    "Overlay Pad & Android 14+ Motion Capture"
-                                } else {
-                                    "Overlay Touch Pad · ${compatibilityReport.androidVersionLabel}"
-                                },
+                                text = "Record, quick-save, switch speed, and hide to screen edge from one bar.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = TextSecondary
                             )
                         }
                         Spacer(Modifier.width(8.dp))
                         RecordingIndicator(
                             status = recordingState.status,
-                            isOverlayRunning = isRecordingOverlayActive
+                            isOverlayRunning = isRecordingOverlayActive || isMacroOverlayActive
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        PrimaryPurpleButton(
+                            text = if (isMacroOverlayActive) "Close Floating Dock" else "Launch Floating Dock",
+                            icon = if (isMacroOverlayActive) MacroXIcons.Stop else MacroXIcons.LayersFilled,
+                            containerColor = if (isMacroOverlayActive) StatusError else ElectricPurple,
+                            onClick = onLaunchUnifiedDock,
+                            modifier = Modifier
+                                .weight(1.45f)
+                                .testTag("launch_unified_dock_button")
+                        )
+                        SecondaryButton(
+                            text = "Record",
+                            icon = MacroXIcons.FiberManualRecordFilled,
+                            accentColor = BrightPurple,
+                            borderColor = ElectricPurple.copy(alpha = 0.55f),
+                            onClick = onStartRecordingClick,
+                            modifier = Modifier
+                                .weight(0.85f)
+                                .height(52.dp)
+                                .testTag("record_new_macro_button")
                         )
                     }
 
@@ -192,9 +208,9 @@ fun HomeScreen(
                     PermissionStatusRow(
                         title = "Accessibility Service",
                         subtitle = if (permissionStatus.isPlaybackReady) {
-                            "Gesture playback ready"
+                            "Gesture replay & Volume-Down stop ready"
                         } else {
-                            "Required to dispatch recorded touches"
+                            "Required to replay recorded touches"
                         },
                         isGranted = permissionStatus.isPlaybackReady,
                         actionLabel = if (permissionStatus.isPlaybackReady) null else "Enable",
@@ -202,31 +218,112 @@ fun HomeScreen(
                         testTag = "home_enable_accessibility_button"
                     )
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
 
                     PermissionStatusRow(
                         title = "Overlay Permission",
                         subtitle = if (permissionStatus.overlayGranted) {
-                            if (isMacroOverlayActive) "Floating controls active" else "Ready for floating toolbar & buttons"
+                            if (isMacroOverlayActive) "Floating dock active over games" else "Ready to display dock over games"
                         } else {
-                            "Required to draw controls over games"
+                            "Required to draw the floating dock over games"
                         },
                         isGranted = permissionStatus.overlayGranted,
                         actionLabel = if (permissionStatus.overlayGranted) null else "Enable",
                         onActionClick = onOpenOverlaySettings,
                         testTag = "home_enable_overlay_button"
                     )
+                }
+            }
 
-                    Spacer(Modifier.height(18.dp))
+            // 4. Quick Speed & Turbo Zero-Gap Profile Card
+            item {
+                MacroStatusCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Speed & Turbo Engine",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Applies to dock playback and new quick-saved macros",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Text(
+                            text = "${settings.defaultPlaybackSpeed.roundToInt().takeIf { abs(settings.defaultPlaybackSpeed - it) < 0.05f } ?: settings.defaultPlaybackSpeed}x",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = BrightPurple
+                        )
+                    }
 
-                    PrimaryPurpleButton(
-                        text = if (isRecordingOverlayActive) "Open Active Recording" else "Start Recording",
-                        icon = Icons.Default.FiberManualRecord,
-                        onClick = onStartRecordingClick,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("record_new_macro_button")
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        GestureScheduler.SPEED_PRESETS.forEach { preset ->
+                            val selected = abs(settings.defaultPlaybackSpeed - preset) < 0.05f
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSetDefaultSpeed(preset) },
+                                label = {
+                                    Text(
+                                        text = "${preset.roundToInt()}x",
+                                        maxLines = 1
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PurpleSubtle,
+                                    selectedLabelColor = BrightPurple
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("home_speed_${preset.roundToInt()}x")
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        color = SurfaceDivider
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Turbo Zero-Gap Mode",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Batches rapid taps into one gesture dispatch and removes the 120ms loop gap. Actual game registration still depends on frame rate.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Switch(
+                            checked = settings.turboZeroGapEnabled,
+                            onCheckedChange = onSetTurboZeroGap,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = TextPrimary,
+                                checkedTrackColor = ElectricPurple,
+                                uncheckedTrackColor = SurfaceElevated
+                            ),
+                            modifier = Modifier.testTag("home_turbo_switch")
+                        )
+                    }
                 }
             }
 
@@ -243,7 +340,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         QuickAccessTile(
-                            icon = Icons.Default.FolderOpen,
+                            icon = MacroXIcons.FolderOpenFilled,
                             title = "Library",
                             subtitle = "$totalMacrosCount saved",
                             onClick = onNavigateToLibrary,
@@ -252,9 +349,9 @@ fun HomeScreen(
                                 .testTag("home_quick_library")
                         )
                         QuickAccessTile(
-                            icon = Icons.Default.Layers,
-                            title = "Floating",
-                            subtitle = if (isMacroOverlayActive) "Active ($floatingButtonsCount)" else "$floatingButtonsCount buttons",
+                            icon = MacroXIcons.LayersFilled,
+                            title = "Buttons",
+                            subtitle = if (isMacroOverlayActive) "Dock On ($floatingButtonsCount)" else "$floatingButtonsCount custom",
                             highlight = isMacroOverlayActive,
                             onClick = onNavigateToFloating,
                             modifier = Modifier
@@ -262,7 +359,7 @@ fun HomeScreen(
                                 .testTag("home_quick_floating")
                         )
                         QuickAccessTile(
-                            icon = Icons.Default.Memory,
+                            icon = MacroXIcons.Memory,
                             title = "Diagnostics",
                             subtitle = "API ${compatibilityReport.apiLevel}",
                             onClick = onNavigateToSettings,
@@ -299,9 +396,9 @@ fun HomeScreen(
             if (recentMacros.isEmpty()) {
                 item {
                     EmptyStateView(
-                        icon = Icons.Default.TouchApp,
+                        icon = MacroXIcons.TouchApp,
                         title = "No macros yet",
-                        description = "Start a recording session over your game or build a custom touch sequence in the timeline editor.",
+                        description = "Launch the Floating Dock over your game to record and quick-save in 3 taps, or craft a custom sequence in the Editor.",
                         actionLabel = "Create in Editor",
                         onActionClick = onCreateBlankMacro,
                         actionTestTag = "home_create_manual_macro_button"

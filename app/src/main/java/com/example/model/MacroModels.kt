@@ -82,8 +82,14 @@ data class FloatingButtonConfig(
     val isEnabled: Boolean = true
 )
 
+enum class DockEdge {
+    LEFT,
+    RIGHT
+}
+
 data class AppSettings(
     val defaultPlaybackSpeed: Float = 1.0f,
+    val turboZeroGapEnabled: Boolean = false,
     val defaultRepeatMode: RepeatMode = RepeatMode.ONCE,
     val defaultRepeatCount: Int = 1,
     val preferredRecordingMode: RecordingMode = RecordingMode.OVERLAY_CAPTURE,
@@ -93,7 +99,11 @@ data class AppSettings(
     val defaultButtonColorArgb: Long = 0xFF9B5CFFL,
     val defaultButtonSizeDp: Int = 60,
     val defaultButtonAlpha: Float = 0.90f,
-    val floatingPanelCollapsedByDefault: Boolean = false
+    val floatingPanelCollapsedByDefault: Boolean = false,
+    val activeDockMacroId: Long? = null,
+    val dockEdge: DockEdge = DockEdge.LEFT,
+    val dockPosX: Int = 16,
+    val dockPosY: Int = 220
 )
 
 @JsonClass(generateAdapter = true)

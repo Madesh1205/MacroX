@@ -294,6 +294,80 @@ class RecordingEngine {
         }
     }
 
+    /**
+     * Pauses active capture and builds a normalized MacroData snapshot WITHOUT clearing recorded
+     * strokes. Call [completeSavedSession] only after database persistence succeeds so failed saves
+     * never discard the user's captured gestures.
+     */
+    fun snapshotMacroForSave(
+        defaultName: String,
+        defaultSpeed: Float = 1.0f,
+        repeatMode: com.example.model.RepeatMode = com.example.model.RepeatMode.ONCE,
+        repeatCount: Int = 1
+    ): MacroData? {
+        synchronized(lock) {
+            val now = SystemClock.uptimeMillis()
+            finalizeAllActiveStrokes(now)
+            if (_state.value.status == RecordingStatus.RECORDING) {
+                pausedAtRealtimeMs = now
+            }
+
+            val strokesSnapshot = normalizeStartTimes(completedStrokes.toList())
+            val current = _state.value
+
+            _state.update {
+                it.copy(
+                    status = if (it.status == RecordingStatus.RECORDING) RecordingStatus.PAUSED else it.status,
+                    isPassthrough = true,
+                    activeFingerTrails = emptyMap(),
+                    recordedStrokes = completedStrokes.toList(),
+                    elapsedMs = currentElapsedMsLocked(now)
+                )
+            }
+
+            if (strokesSnapshot.isEmpty()) {
+                return null
+            }
+
+            val timestamp = System.currentTimeMillis()
+            return MacroData(
+                id = 0L,
+                name = defaultName.trim().ifEmpty { "Macro" },
+                strokes = strokesSnapshot,
+                recordedWidth = current.screenWidth,
+                recordedHeight = current.screenHeight,
+                recordedOrientation = current.orientation,
+                defaultSpeed = defaultSpeed.coerceIn(
+                    com.example.playback.GestureScheduler.MIN_SPEED,
+                    com.example.playback.GestureScheduler.MAX_SPEED
+                ),
+                repeatMode = repeatMode,
+                repeatCount = repeatCount.coerceAtLeast(1),
+                createdAt = timestamp,
+                updatedAt = timestamp
+            )
+        }
+    }
+
+    /**
+     * Clears the active recording buffers after a successful quick-save to Room.
+     */
+    fun completeSavedSession() {
+        synchronized(lock) {
+            val current = _state.value
+            clearInternal()
+            _state.value = RecordingSessionState(
+                status = RecordingStatus.IDLE,
+                mode = current.mode,
+                isPassthrough = true,
+                pendingSaveMacro = null,
+                screenWidth = current.screenWidth,
+                screenHeight = current.screenHeight,
+                orientation = current.orientation
+            )
+        }
+    }
+
     fun cancelSession() {
         synchronized(lock) {
             clearInternal()

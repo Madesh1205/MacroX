@@ -25,9 +25,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.RestartAlt
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -64,6 +61,7 @@ import com.example.permissions.PermissionStatus
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.FloatingButtonPreview
 import com.example.ui.components.MacroStatusCard
+import com.example.ui.components.MacroXIcons
 import com.example.ui.components.PermissionStatusRow
 import com.example.ui.components.PrimaryPurpleButton
 import com.example.ui.components.SecondaryButton
@@ -138,15 +136,15 @@ fun FloatingControlsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Enable Floating Controls",
+                                text = "Unified Gaming Dock",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary
                             )
                             Text(
                                 text = if (isMacroOverlayActive) {
-                                    "Overlay active · Drag buttons to save positions"
+                                    "Dock active · Record, switch speed, or hide to screen edge over games"
                                 } else {
-                                    "Show control hub and macro triggers above games"
+                                    "Show the unified dock & custom floating buttons above games"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
@@ -187,12 +185,12 @@ fun FloatingControlsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Start Control Panel Collapsed",
+                                text = "Start Dock Hidden as Edge Tab",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimary
                             )
                             Text(
-                                text = "Launch as a compact pill to minimize screen clutter",
+                                text = "Snap directly into a translucent edge handle until tapped",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -222,7 +220,7 @@ fun FloatingControlsScreen(
                             .height(46.dp)
                             .testTag("floating_stop_all_button")
                     ) {
-                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(MacroXIcons.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("STOP ALL PLAYBACK", style = MaterialTheme.typography.labelLarge)
                     }
@@ -253,7 +251,7 @@ fun FloatingControlsScreen(
                         if (buttons.isNotEmpty()) {
                             SecondaryButton(
                                 text = "Reset",
-                                icon = Icons.Default.RestartAlt,
+                                icon = MacroXIcons.RestartAlt,
                                 onClick = onResetPositions
                             )
                         }
@@ -272,7 +270,7 @@ fun FloatingControlsScreen(
             if (buttons.isEmpty()) {
                 item {
                     EmptyStateView(
-                        icon = Icons.Default.Layers,
+                        icon = MacroXIcons.LayersFilled,
                         title = "No floating buttons",
                         description = "Add a customizable floating trigger button, assign one of your macros, and drag it anywhere on screen.",
                         actionLabel = "Add Floating Button",

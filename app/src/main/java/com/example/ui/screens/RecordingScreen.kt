@@ -21,10 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.FiberManualRecord
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -48,6 +45,7 @@ import com.example.permissions.PermissionStatus
 import com.example.recording.RecordingSessionState
 import com.example.recording.RecordingStatus
 import com.example.ui.components.MacroStatusCard
+import com.example.ui.components.MacroXIcons
 import com.example.ui.components.PermissionStatusRow
 import com.example.ui.components.PrimaryPurpleButton
 import com.example.ui.components.RecordingIndicator
@@ -210,7 +208,7 @@ fun RecordingScreen(
                                 if (recordingState.status == RecordingStatus.RECORDING) {
                                     SecondaryButton(
                                         text = "Pause",
-                                        icon = Icons.Default.Pause,
+                                        icon = MacroXIcons.Pause,
                                         accentColor = StatusWarning,
                                         borderColor = StatusWarning.copy(alpha = 0.5f),
                                         onClick = onPauseRecording,
@@ -232,7 +230,7 @@ fun RecordingScreen(
 
                                 PrimaryPurpleButton(
                                     text = "Stop & Save",
-                                    icon = Icons.Default.Save,
+                                    icon = MacroXIcons.Save,
                                     containerColor = StatusSuccess.copy(alpha = 0.18f),
                                     enabled = recordingState.strokeCount > 0,
                                     onClick = onStopAndSaveRecording,
@@ -397,7 +395,7 @@ fun RecordingScreen(
                         (selectedMode != RecordingMode.ACCESSIBILITY_MOTION || permissionStatus.isPlaybackReady)
                     PrimaryPurpleButton(
                         text = "Start Recording",
-                        icon = Icons.Default.FiberManualRecord,
+                        icon = MacroXIcons.FiberManualRecordFilled,
                         enabled = canStart,
                         onClick = { onLaunchRecordingOverlay(selectedMode) },
                         modifier = Modifier

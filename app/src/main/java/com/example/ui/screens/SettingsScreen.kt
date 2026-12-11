@@ -60,6 +60,9 @@ import com.example.ui.theme.TextSecondary
 import java.util.Locale
 import kotlin.math.roundToInt
 
+import com.example.playback.GestureScheduler
+import kotlin.math.abs
+
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
@@ -67,6 +70,7 @@ fun SettingsScreen(
     compatibilityReport: DeviceCompatibilityReport,
     isForegroundServiceActive: Boolean,
     onSetDefaultSpeed: (Float) -> Unit,
+    onSetTurboZeroGap: (Boolean) -> Unit,
     onSetDefaultRepeatMode: (RepeatMode) -> Unit,
     onSetDefaultRepeatCount: (Int) -> Unit,
     onSetPreferredRecordingMode: (RecordingMode) -> Unit,
@@ -211,19 +215,63 @@ fun SettingsScreen(
                             color = BrightPurple
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        GestureScheduler.SPEED_PRESETS.forEach { preset ->
+                            val selected = abs(settings.defaultPlaybackSpeed - preset) < 0.05f
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSetDefaultSpeed(preset) },
+                                label = { Text("${preset.roundToInt()}x", maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PurpleSubtle,
+                                    selectedLabelColor = BrightPurple
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                     Slider(
-                        value = settings.defaultPlaybackSpeed,
-                        onValueChange = {
-                            val stepped = (it * 4f).roundToInt() / 4f
+                        value = settings.defaultPlaybackSpeed.coerceIn(
+                            GestureScheduler.MIN_SPEED,
+                            GestureScheduler.MAX_SPEED
+                        ),
+                        onValueChange = { raw ->
+                            val stepped = if (raw < 2.0f) {
+                                (raw * 4f).roundToInt() / 4f
+                            } else {
+                                (raw * 2f).roundToInt() / 2f
+                            }
                             onSetDefaultSpeed(stepped)
                         },
-                        valueRange = 0.25f..4.0f,
-                        steps = 14,
+                        valueRange = GestureScheduler.MIN_SPEED..GestureScheduler.MAX_SPEED,
                         colors = SliderDefaults.colors(
                             thumbColor = ElectricPurple,
                             activeTrackColor = ElectricPurple,
                             inactiveTrackColor = SurfaceDivider
                         )
+                    )
+
+                    SectionDivider()
+
+                    SettingsRow(
+                        title = "Turbo Zero-Gap Mode",
+                        subtitle = "Combines compatible sequential taps into one Android gesture dispatch and removes the 120ms inter-loop pause. Real-world speed still depends on Android and game touch sampling.",
+                        trailing = {
+                            Switch(
+                                checked = settings.turboZeroGapEnabled,
+                                onCheckedChange = onSetTurboZeroGap,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = TextPrimary,
+                                    checkedTrackColor = ElectricPurple,
+                                    uncheckedTrackColor = SurfaceElevated
+                                ),
+                                modifier = Modifier.testTag("settings_turbo_switch")
+                            )
+                        }
                     )
 
                     SectionDivider()
@@ -269,7 +317,7 @@ fun SettingsScreen(
 
                     SettingsRow(
                         title = "Volume Down Emergency Stop",
-                        subtitle = "Immediately halt active playback or motion capture via hardware key",
+                        subtitle = "Immediately halts pending batches and loops via hardware key. Note: a single gesture already handed to Android may finish before touch control releases.",
                         trailing = {
                             Switch(
                                 checked = settings.volumeDownEmergencyStop,
@@ -370,8 +418,8 @@ fun SettingsScreen(
                     SectionDivider()
 
                     SettingsRow(
-                        title = "Start Control Hub Collapsed",
-                        subtitle = "Show floating panel as a compact pill by default",
+                        title = "Start Dock Hidden as Edge Tab",
+                        subtitle = "Launch the unified dock tucked flush to the screen edge at 35% opacity",
                         trailing = {
                             Switch(
                                 checked = settings.floatingPanelCollapsedByDefault,

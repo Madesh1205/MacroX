@@ -19,9 +19,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.PanTool
-import androidx.compose.material.icons.filled.SwipeRight
-import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -83,9 +80,9 @@ fun TimelineTrack(
             val leftDp = (stroke.startTimeMs * pixelsPerMs).dp
             val widthDp = (stroke.durationMs * pixelsPerMs).coerceAtLeast(58f).dp
             val icon = when (stroke.gestureType) {
-                GestureType.TAP -> Icons.Default.TouchApp
-                GestureType.LONG_PRESS -> Icons.Default.PanTool
-                GestureType.SWIPE -> Icons.Default.SwipeRight
+                GestureType.TAP -> MacroXIcons.TouchApp
+                GestureType.LONG_PRESS -> MacroXIcons.PanTool
+                GestureType.SWIPE -> MacroXIcons.SwipeRight
             }
             val shortType = when (stroke.gestureType) {
                 GestureType.TAP -> "Tap"

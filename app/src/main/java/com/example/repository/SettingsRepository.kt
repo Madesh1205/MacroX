@@ -12,8 +12,10 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppSettings
+import com.example.model.DockEdge
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
+import com.example.playback.GestureScheduler
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -25,6 +27,7 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val DEFAULT_SPEED = floatPreferencesKey("default_playback_speed")
+        val TURBO_ZERO_GAP = booleanPreferencesKey("turbo_zero_gap_enabled")
         val DEFAULT_REPEAT_MODE = stringPreferencesKey("default_repeat_mode")
         val DEFAULT_REPEAT_COUNT = intPreferencesKey("default_repeat_count")
         val RECORDING_MODE = stringPreferencesKey("preferred_recording_mode")
@@ -35,6 +38,10 @@ class SettingsRepository(private val context: Context) {
         val DEFAULT_BTN_SIZE = intPreferencesKey("default_button_size_dp")
         val DEFAULT_BTN_ALPHA = floatPreferencesKey("default_button_alpha")
         val PANEL_COLLAPSED = booleanPreferencesKey("floating_panel_collapsed")
+        val ACTIVE_DOCK_MACRO_ID = longPreferencesKey("active_dock_macro_id")
+        val DOCK_EDGE = stringPreferencesKey("dock_edge")
+        val DOCK_POS_X = intPreferencesKey("dock_pos_x")
+        val DOCK_POS_Y = intPreferencesKey("dock_pos_y")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -51,8 +58,15 @@ class SettingsRepository(private val context: Context) {
             RecordingMode.OVERLAY_CAPTURE
         }
 
+        val savedDockMacroId = prefs[Keys.ACTIVE_DOCK_MACRO_ID]?.takeIf { it > 0L }
+        val savedDockEdge = prefs[Keys.DOCK_EDGE]?.let {
+            runCatching { DockEdge.valueOf(it) }.getOrNull()
+        } ?: DockEdge.LEFT
+
         AppSettings(
-            defaultPlaybackSpeed = (prefs[Keys.DEFAULT_SPEED] ?: 1.0f).coerceIn(0.25f, 4.0f),
+            defaultPlaybackSpeed = (prefs[Keys.DEFAULT_SPEED] ?: 1.0f)
+                .coerceIn(GestureScheduler.MIN_SPEED, GestureScheduler.MAX_SPEED),
+            turboZeroGapEnabled = prefs[Keys.TURBO_ZERO_GAP] ?: false,
             defaultRepeatMode = prefs[Keys.DEFAULT_REPEAT_MODE]?.let {
                 runCatching { RepeatMode.valueOf(it) }.getOrDefault(RepeatMode.ONCE)
             } ?: RepeatMode.ONCE,
@@ -64,12 +78,22 @@ class SettingsRepository(private val context: Context) {
             defaultButtonColorArgb = prefs[Keys.DEFAULT_BTN_COLOR] ?: 0xFF9B5CFFL,
             defaultButtonSizeDp = (prefs[Keys.DEFAULT_BTN_SIZE] ?: 60).coerceIn(48, 88),
             defaultButtonAlpha = (prefs[Keys.DEFAULT_BTN_ALPHA] ?: 0.90f).coerceIn(0.30f, 1.0f),
-            floatingPanelCollapsedByDefault = prefs[Keys.PANEL_COLLAPSED] ?: false
+            floatingPanelCollapsedByDefault = prefs[Keys.PANEL_COLLAPSED] ?: false,
+            activeDockMacroId = savedDockMacroId,
+            dockEdge = savedDockEdge,
+            dockPosX = (prefs[Keys.DOCK_POS_X] ?: 16).coerceAtLeast(0),
+            dockPosY = (prefs[Keys.DOCK_POS_Y] ?: 220).coerceAtLeast(0)
         )
     }
 
     suspend fun updateDefaultSpeed(speed: Float) {
-        context.settingsDataStore.edit { it[Keys.DEFAULT_SPEED] = speed.coerceIn(0.25f, 4.0f) }
+        context.settingsDataStore.edit {
+            it[Keys.DEFAULT_SPEED] = speed.coerceIn(GestureScheduler.MIN_SPEED, GestureScheduler.MAX_SPEED)
+        }
+    }
+
+    suspend fun updateTurboZeroGapEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.TURBO_ZERO_GAP] = enabled }
     }
 
     suspend fun updateDefaultRepeatMode(mode: RepeatMode) {
@@ -114,5 +138,23 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updatePanelCollapsedByDefault(collapsed: Boolean) {
         context.settingsDataStore.edit { it[Keys.PANEL_COLLAPSED] = collapsed }
+    }
+
+    suspend fun updateActiveDockMacroId(macroId: Long?) {
+        context.settingsDataStore.edit {
+            if (macroId != null && macroId > 0L) {
+                it[Keys.ACTIVE_DOCK_MACRO_ID] = macroId
+            } else {
+                it.remove(Keys.ACTIVE_DOCK_MACRO_ID)
+            }
+        }
+    }
+
+    suspend fun updateDockPosition(edge: DockEdge, posX: Int, posY: Int) {
+        context.settingsDataStore.edit {
+            it[Keys.DOCK_EDGE] = edge.name
+            it[Keys.DOCK_POS_X] = posX.coerceAtLeast(0)
+            it[Keys.DOCK_POS_Y] = posY.coerceAtLeast(0)
+        }
     }
 }

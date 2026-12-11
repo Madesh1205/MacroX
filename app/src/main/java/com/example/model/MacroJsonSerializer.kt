@@ -82,7 +82,7 @@ object MacroJsonSerializer {
         val cleanName = macro.name.trim().ifEmpty { "Imported Macro" }.take(64)
         val cleanWidth = macro.recordedWidth.coerceIn(240, 8192)
         val cleanHeight = macro.recordedHeight.coerceIn(240, 8192)
-        val cleanSpeed = (if (macro.defaultSpeed.isFinite()) macro.defaultSpeed else 1.0f).coerceIn(0.25f, 4.0f)
+        val cleanSpeed = (if (macro.defaultSpeed.isFinite()) macro.defaultSpeed else 1.0f).coerceIn(0.25f, 20.0f)
         val cleanRepeatCount = macro.repeatCount.coerceIn(1, 9999)
 
         val validStrokes = macro.strokes.mapIndexed { idx, stroke ->

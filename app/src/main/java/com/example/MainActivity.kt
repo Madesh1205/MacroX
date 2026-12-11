@@ -24,15 +24,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.FiberManualRecord
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.FiberManualRecord
-import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -62,6 +56,7 @@ import com.example.permissions.PermissionsManager
 import com.example.playback.PlaybackState
 import com.example.ui.components.GameMacroBottomNavigation
 import com.example.ui.components.GameMacroNavigationRail
+import com.example.ui.components.MacroXIcons
 import com.example.ui.components.NavDestinationItem
 import com.example.ui.components.SaveRecordedMacroDialog
 import com.example.ui.screens.EditorScreen
@@ -84,9 +79,9 @@ private fun editorRoute(macroId: Long) = "editor/$macroId"
 
 private val TopNavDestinations = listOf(
     NavDestinationItem(ROUTE_HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home),
-    NavDestinationItem(ROUTE_LIBRARY, "Library", Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen),
-    NavDestinationItem(ROUTE_RECORD, "Record", Icons.Filled.FiberManualRecord, Icons.Outlined.FiberManualRecord),
-    NavDestinationItem(ROUTE_FLOATING, "Floating", Icons.Filled.Layers, Icons.Outlined.Layers),
+    NavDestinationItem(ROUTE_LIBRARY, "Library", MacroXIcons.FolderOpenFilled, MacroXIcons.FolderOpenOutlined),
+    NavDestinationItem(ROUTE_RECORD, "Record", MacroXIcons.FiberManualRecordFilled, MacroXIcons.FiberManualRecordOutlined),
+    NavDestinationItem(ROUTE_FLOATING, "Floating", MacroXIcons.LayersFilled, MacroXIcons.LayersOutlined),
     NavDestinationItem(ROUTE_SETTINGS, "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
 )
 
@@ -240,13 +235,17 @@ fun GameMacroApp(
                                 recentMacros = recentMacros,
                                 totalMacrosCount = allMacros.size,
                                 floatingButtonsCount = floatingButtons.size,
+                                settings = settings,
                                 permissionStatus = permissionStatus,
                                 compatibilityReport = viewModel.compatibilityReport,
                                 playbackState = playbackState,
                                 recordingState = recordingState,
                                 isMacroOverlayActive = isMacroOverlayActive,
                                 isRecordingOverlayActive = isRecordingOverlayActive,
+                                onLaunchUnifiedDock = viewModel::launchUnifiedDock,
                                 onStartRecordingClick = { navigateTopLevel(ROUTE_RECORD) },
+                                onSetDefaultSpeed = viewModel::setDefaultSpeed,
+                                onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
                                 onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
                                 onPlayOrStopMacro = { macro ->
@@ -366,6 +365,7 @@ fun GameMacroApp(
                                 compatibilityReport = viewModel.compatibilityReport,
                                 isForegroundServiceActive = isMacroOverlayActive || isRecordingOverlayActive,
                                 onSetDefaultSpeed = viewModel::setDefaultSpeed,
+                                onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
                                 onSetDefaultRepeatMode = viewModel::setDefaultRepeatMode,
                                 onSetDefaultRepeatCount = viewModel::setDefaultRepeatCount,
                                 onSetPreferredRecordingMode = viewModel::setPreferredRecordingMode,
@@ -393,6 +393,8 @@ fun GameMacroApp(
                             val macro by viewModel.observeMacro(macroId).collectAsStateWithLifecycle(initialValue = null)
                             EditorScreen(
                                 macro = macro,
+                                turboZeroGapEnabled = settings.turboZeroGapEnabled,
+                                onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
                                 onBack = { navController.popBackStack() },
                                 onSaveMacro = { updated -> viewModel.updateMacro(updated) },
                                 onPlayLiveMacro = { target -> viewModel.playMacro(target) }
