@@ -19,6 +19,7 @@ class WirelessPairingActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         val app = context.applicationContext as? GameMacroApplication ?: return
+        if (!app.isContainerInitialized) return
         val coordinator = app.container.directCoordinator
 
         when (action) {

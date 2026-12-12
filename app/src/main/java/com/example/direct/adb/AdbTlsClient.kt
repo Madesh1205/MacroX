@@ -70,13 +70,18 @@ class AdbTlsClient(
                 startHandshake()
             }
 
-            val exportedKey = keyExportFn(
-                sslSocket,
-                Spake2Protocol.EXPORTED_KEY_LABEL,
-                Spake2Protocol.EXPORTED_KEY_SIZE
-            ) ?: return AdbPairResult.Failed(
-                "Device TLS stack did not export pairing keying material."
+            val (exportedKey, exportErr) = tryExportTlsKeyingMaterial(
+                socket = sslSocket,
+                label = Spake2Protocol.EXPORTED_KEY_LABEL,
+                length = Spake2Protocol.EXPORTED_KEY_SIZE,
+                customFn = keyExportFn
             )
+            if (exportedKey == null || exportedKey.isEmpty()) {
+                val detail = exportErr?.let { " ($it)" }.orEmpty()
+                return AdbPairResult.Failed(
+                    "Device TLS stack did not export pairing keying material for $host:$port$detail."
+                )
+            }
 
             val codeBytes = cleanCode.toByteArray(Charsets.UTF_8)
             val password = ByteArray(codeBytes.size + exportedKey.size)
@@ -95,7 +100,7 @@ class AdbTlsClient(
 
             val serverSpakePacket = readPairingPacket(input, maxPayload = 1024)
             if (serverSpakePacket.type != Spake2Protocol.PACKET_TYPE_SPAKE2_MSG || serverSpakePacket.payload.size != 32) {
-                return AdbPairResult.Failed("Unexpected SPAKE2 response from device.")
+                return AdbPairResult.Failed("Unexpected SPAKE2 response from $host:$port.")
             }
 
             val sharedSecret = spake.processPeerMessage(serverSpakePacket.payload)
@@ -112,35 +117,43 @@ class AdbTlsClient(
 
             val serverPeerPacket = readPairingPacket(input, maxPayload = 16_384)
             if (serverPeerPacket.type != Spake2Protocol.PACKET_TYPE_PEER_INFO) {
-                return AdbPairResult.Failed("Device aborted pairing before confirming identity.")
+                return AdbPairResult.Failed("Device aborted pairing before confirming identity ($host:$port).")
             }
 
             val decryptedServerPeer = try {
                 cipher.decrypt(serverPeerPacket.payload)
             } catch (_: AEADBadTagException) {
                 return AdbPairResult.Failed(
-                    reason = "Pairing code was rejected. Double-check the 6-digit code shown on Wireless Debugging.",
+                    reason = "Pairing code rejected by $host:$port. Double-check the active 6-digit code in Wireless Debugging.",
                     isBadCode = true
                 )
             }
 
             if (decryptedServerPeer.size != Spake2Protocol.PEER_INFO_TOTAL_SIZE) {
-                return AdbPairResult.Failed("Malformed PeerInfo confirmation from device.")
+                return AdbPairResult.Failed("Malformed PeerInfo confirmation from $host:$port.")
             }
 
             AdbPairResult.Paired
         } catch (e: AEADBadTagException) {
             AdbPairResult.Failed(
-                reason = "Pairing code was rejected (${e.message ?: "GCM tag mismatch"}).",
+                reason = "Pairing code rejected by $host:$port (${e.message ?: "GCM tag mismatch"}).",
                 isBadCode = true
             )
-        } catch (e: EOFException) {
+        } catch (_: EOFException) {
             AdbPairResult.Failed(
-                reason = "Pairing closed by device. Make sure the 6-digit pairing popup is still open and matches the code.",
+                reason = "Pairing closed by $host:$port. Keep the 6-digit pairing popup open while submitting the code.",
                 isBadCode = true
+            )
+        } catch (e: java.net.ConnectException) {
+            AdbPairResult.Failed(
+                reason = "Could not connect to $host:$port (${e.message ?: "connection refused"}). Check the pairing popup port or enter IP:Port manually."
+            )
+        } catch (_: java.net.SocketTimeoutException) {
+            AdbPairResult.Failed(
+                reason = "Timed out reaching $host:$port. Ensure Wi-Fi is active and the 'Pair with pairing code' dialog is open."
             )
         } catch (e: Throwable) {
-            AdbPairResult.Failed("Wireless pairing failed: ${e.message ?: e.javaClass.simpleName}")
+            AdbPairResult.Failed("Wireless pairing failed ($host:$port): ${e.message ?: e.javaClass.simpleName}")
         } finally {
             runCatching { sslSocket?.close() }
             runCatching { rawSocket?.close() }
@@ -470,16 +483,33 @@ class AdbTlsClient(
             appPackage: String,
             helperClass: String,
             processTag: String,
-            ipcPort: Int
+            ipcPort: Int,
+            channel: String = "WIRELESS_ADB",
+            fallbackApkPath: String? = null
         ): String {
-            return "APK=\$(pm path $appPackage | grep -m1 base.apk | cut -d: -f2); " +
-                "[ -n \"\$APK\" ] || APK=\$(pm path $appPackage | head -n 1 | cut -d: -f2); " +
+            // Bracket first character in `pkill -f` so `sh -c "... --nice-name=$processTag ..."`
+            // never matches and terminates its own launcher shell before app_process spawns.
+            val pkillPattern = if (processTag.length >= 2) {
+                "[${processTag.first()}]${processTag.drop(1)}"
+            } else {
+                processTag
+            }
+            val safeFallbackApk = fallbackApkPath?.takeIf { it.isNotBlank() && !it.contains('\'') && !it.contains('"') }
+            val fallbackClause = if (safeFallbackApk != null) {
+                "[ -n \"\$APK\" ] || APK=\"$safeFallbackApk\"; "
+            } else {
+                ""
+            }
+            return "APK=\$(pm path $appPackage 2>/dev/null | grep -m1 base.apk | cut -d: -f2); " +
+                "[ -n \"\$APK\" ] || APK=\$(pm path $appPackage 2>/dev/null | head -n 1 | cut -d: -f2); " +
+                fallbackClause +
                 "[ -n \"\$APK\" ] || { echo $LAUNCH_MISSING_APK_MARKER; exit 4; }; " +
                 "IFS= read -r MACROX_TOK; " +
-                "pkill -f $processTag >/dev/null 2>&1 || true; " +
-                "printf '%s\\n' \"\$MACROX_TOK\" | nohup env CLASSPATH=\"\$APK\" app_process /system/bin " +
+                "pkill -f '$pkillPattern' >/dev/null 2>&1 || true; " +
+                "NH=''; command -v nohup >/dev/null 2>&1 && NH=nohup; " +
+                "printf '%s\\n' \"\$MACROX_TOK\" | \$NH env CLASSPATH=\"\$APK\" app_process /system/bin " +
                 "--nice-name=$processTag $helperClass " +
-                "--daemon --bind 127.0.0.1 --port $ipcPort --stdin-auth --channel WIRELESS_ADB " +
+                "--daemon --bind 127.0.0.1 --port $ipcPort --stdin-auth --channel $channel " +
                 ">/dev/null 2>&1 & " +
                 "echo $LAUNCH_OK_MARKER"
         }
@@ -588,13 +618,48 @@ class AdbTlsClient(
             return out
         }
 
+        private fun tryExportTlsKeyingMaterial(
+            socket: SSLSocket,
+            label: String,
+            length: Int,
+            customFn: (SSLSocket, String, Int) -> ByteArray?
+        ): Pair<ByteArray?, String?> {
+            var lastError: String? = null
+            try {
+                val res = customFn(socket, label, length)
+                if (res != null && res.isNotEmpty()) return res to null
+            } catch (t: Throwable) {
+                lastError = t.message ?: t.javaClass.simpleName
+            }
+            // Also try direct platform Conscrypt if custom/SSLSockets failed on an OEM build
+            for (className in listOf("com.android.org.conscrypt.Conscrypt", "org.conscrypt.Conscrypt")) {
+                try {
+                    val clazz = Class.forName(className)
+                    val method = clazz.getMethod(
+                        "exportKeyingMaterial",
+                        SSLSocket::class.java,
+                        String::class.java,
+                        ByteArray::class.java,
+                        Int::class.javaPrimitiveType
+                    )
+                    val exported = method.invoke(null, socket, label, null, length) as? ByteArray
+                    if (exported != null && exported.isNotEmpty()) return exported to null
+                } catch (t: Throwable) {
+                    val cause = t.cause ?: t
+                    lastError = cause.message ?: cause.javaClass.simpleName
+                }
+            }
+            return null to lastError
+        }
+
         fun exportTlsKeyingMaterial(socket: SSLSocket, label: String, length: Int): ByteArray? {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                return runCatching {
+                val apiResult = runCatching {
                     SSLSockets.exportKeyingMaterial(socket, label, null, length)
                 }.getOrNull()
+                if (apiResult != null && apiResult.isNotEmpty()) return apiResult
             }
-            // Android 11 (API 30) fallback via platform Conscrypt
+            // Fallback via platform Conscrypt (Android 11 API 30, or if SSLSockets wrapper fails)
             for (className in listOf("com.android.org.conscrypt.Conscrypt", "org.conscrypt.Conscrypt")) {
                 val exported = runCatching {
                     val clazz = Class.forName(className)
@@ -607,7 +672,7 @@ class AdbTlsClient(
                     )
                     method.invoke(null, socket, label, null, length) as? ByteArray
                 }.getOrNull()
-                if (exported != null) return exported
+                if (exported != null && exported.isNotEmpty()) return exported
             }
             return null
         }

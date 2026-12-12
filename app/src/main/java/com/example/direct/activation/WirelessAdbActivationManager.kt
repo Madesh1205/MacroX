@@ -35,8 +35,16 @@ class WirelessAdbActivationManager(
     private val adbClient = AdbTlsClient()
     private val operationMutex = Mutex()
 
+    @Volatile
+    private var awaitingNotificationVisible: Boolean = false
+
     init {
         discovery.setPairedKeyReady(keyStore.hasPairedSuccessfully())
+        discovery.onPairingEndpointDiscovered = { endpoint ->
+            if (awaitingNotificationVisible && !discovery.state.value.isBusy) {
+                notificationManager.showAwaitingCodeNotification(endpoint)
+            }
+        }
     }
 
     fun startDiscoveryAndRefresh(): WirelessAdbDiscoveryState {
@@ -54,10 +62,13 @@ class WirelessAdbActivationManager(
             return false
         }
         startDiscoveryAndRefresh()
-        return notificationManager.showAwaitingCodeNotification(discovery.state.value.pairingEndpoint)
+        val shown = notificationManager.showAwaitingCodeNotification(discovery.state.value.pairingEndpoint)
+        awaitingNotificationVisible = shown
+        return shown
     }
 
     fun dismissPairingNotification() {
+        awaitingNotificationVisible = false
         notificationManager.dismiss()
     }
 
@@ -112,6 +123,7 @@ class WirelessAdbActivationManager(
                 "Pairing with $pairHost:$pairPort using SPAKE2 + TLS 1.3..."
             )
             if (updateNotification) {
+                awaitingNotificationVisible = false
                 notificationManager.showProgressNotification("Pairing with $pairHost:$pairPort...")
             }
 
@@ -291,9 +303,9 @@ class WirelessAdbActivationManager(
 
     private suspend fun resolvePairingEndpoint(manualEndpoint: String?): Pair<String, Int>? {
         WirelessAdbDiscoveryManager.parseHostPort(manualEndpoint)?.let { return it }
-        for (i in 0 until 12) {
+        for (i in 0 until 20) {
             WirelessAdbDiscoveryManager.parseHostPort(discovery.state.value.pairingEndpoint)?.let { return it }
-            if (i < 11) delay(200L)
+            if (i < 19) delay(200L)
         }
         return null
     }

@@ -32,9 +32,11 @@
 -keep enum com.example.direct.protocol.DirectIpcCommand { *; }
 -keep enum com.example.direct.DirectActivationChannel { *; }
 
-# 5. Shizuku API classes
+# 5. Shizuku API & AIDL classes
 -keep class rikka.shizuku.** { *; }
 -dontwarn rikka.shizuku.**
+-keep class moe.shizuku.server.** { *; }
+-dontwarn moe.shizuku.server.**
 
 # Preserve source file & line numbers for crash diagnostics
 -keepattributes SourceFile,LineNumberTable

@@ -30,9 +30,12 @@ object Spake2Protocol {
     const val PEER_INFO_MAX_DATA_SIZE = 8191
     const val PEER_INFO_TOTAL_SIZE = 8192
 
-    const val CLIENT_NAME = "adb pair client"
-    const val SERVER_NAME = "adb pair server"
-    const val EXPORTED_KEY_LABEL = "adb-label"
+    // AOSP `pairing_auth.cpp` passes `sizeof(kClientName)` / `sizeof(kServerName)` (16 bytes each)
+    // and `tls_connection.cpp` passes `sizeof(kExportedKeyLabel)` (10 bytes), including the trailing NUL.
+    // `aes_128_gcm.cpp` uses `sizeof(info) - 1` (31 bytes, no NUL) for HKDF_INFO.
+    const val CLIENT_NAME = "adb pair client\u0000"
+    const val SERVER_NAME = "adb pair server\u0000"
+    const val EXPORTED_KEY_LABEL = "adb-label\u0000"
     const val EXPORTED_KEY_SIZE = 64
     private const val HKDF_INFO = "adb pairing_auth aes-128-gcm key"
 

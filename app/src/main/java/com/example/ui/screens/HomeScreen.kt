@@ -112,6 +112,7 @@ fun HomeScreen(
     onNavigateToLibrary: () -> Unit,
     onNavigateToFloating: () -> Unit,
     onNavigateToSettings: () -> Unit,
+    onOpenHelp: () -> Unit = {},
     onCreateBlankMacro: () -> Unit
 ) {
     var macroToRename by remember { mutableStateOf<MacroData?>(null) }
@@ -130,12 +131,27 @@ fun HomeScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Top Bar: Wordmark + Small Icon + Settings Shortcut
+            // 1. Top Bar: Wordmark + Small Icon + Help + Settings Shortcut
             item {
                 GameMacroTopBar(
                     title = "MacroX",
                     showBrandLogo = true,
-                    onSettingsClick = onNavigateToSettings
+                    onSettingsClick = onNavigateToSettings,
+                    trailingContent = {
+                        androidx.compose.material3.IconButton(
+                            onClick = onOpenHelp,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .testTag("topbar_help_button")
+                        ) {
+                            Icon(
+                                imageVector = MacroXIcons.HelpOutline,
+                                contentDescription = "Tutorial and Help",
+                                tint = BrightPurple,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
                 )
             }
 
@@ -432,6 +448,63 @@ fun HomeScreen(
                                 .weight(1f)
                                 .testTag("home_quick_diagnostics")
                         )
+                    }
+
+                    MacroStatusCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_tutorial_help_card"),
+                        containerColor = PurpleSubtle.copy(alpha = 0.25f),
+                        borderColor = ElectricPurple.copy(alpha = 0.45f),
+                        onClick = onOpenHelp,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(PurpleSubtle),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = MacroXIcons.MenuBook,
+                                        contentDescription = null,
+                                        tint = BrightPurple,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                                Column {
+                                    Text(
+                                        text = "Tutorial & Help Guide",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = TextPrimary
+                                    )
+                                    Text(
+                                        text = "How to record, Hold-to-Repeat, Wireless ADB & Shizuku",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Open",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = BrightPurple
+                            )
+                        }
                     }
                 }
             }

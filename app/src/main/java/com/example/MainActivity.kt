@@ -62,6 +62,8 @@ import com.example.ui.components.SaveRecordedMacroDialog
 import com.example.ui.screens.ActivationCenterScreen
 import com.example.ui.screens.EditorScreen
 import com.example.ui.screens.FloatingControlsScreen
+import com.example.ui.screens.HelpScreen
+import com.example.ui.screens.HelpTopic
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.RecordingScreen
@@ -76,6 +78,8 @@ private const val ROUTE_RECORD = "record"
 private const val ROUTE_FLOATING = "floating"
 private const val ROUTE_SETTINGS = "settings"
 private const val ROUTE_ACTIVATE = "activate"
+private const val ROUTE_HELP_PATTERN = "help?topic={topic}"
+private fun helpRoute(topic: HelpTopic = HelpTopic.ALL) = "help?topic=${topic.name}"
 private const val ROUTE_EDITOR_PATTERN = "editor/{macroId}"
 private fun editorRoute(macroId: Long) = "editor/$macroId"
 
@@ -303,6 +307,9 @@ fun GameMacroApp(
                                 onNavigateToLibrary = { navigateTopLevel(ROUTE_LIBRARY) },
                                 onNavigateToFloating = { navigateTopLevel(ROUTE_FLOATING) },
                                 onNavigateToSettings = { navigateTopLevel(ROUTE_SETTINGS) },
+                                onOpenHelp = {
+                                    navController.navigate(helpRoute()) { launchSingleTop = true }
+                                },
                                 onCreateBlankMacro = {
                                     viewModel.createBlankMacro("Custom Macro ${allMacros.size + 1}") { newId ->
                                         navController.navigate(editorRoute(newId))
@@ -407,6 +414,9 @@ fun GameMacroApp(
                                 onOpenActivationCenter = {
                                     navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
                                 },
+                                onOpenHelp = {
+                                    navController.navigate(helpRoute()) { launchSingleTop = true }
+                                },
                                 onSetDefaultSpeed = viewModel::setDefaultSpeed,
                                 onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
                                 onSetDefaultRepeatMode = viewModel::setDefaultRepeatMode,
@@ -440,6 +450,9 @@ fun GameMacroApp(
                                 notificationsGranted = permissionStatus.notificationsGranted,
                                 settings = settings,
                                 onBack = { navController.popBackStack() },
+                                onOpenHelp = {
+                                    navController.navigate(helpRoute(HelpTopic.DIRECT_MODE)) { launchSingleTop = true }
+                                },
                                 onActivateShizuku = viewModel::activateWithShizuku,
                                 onRequestShizukuPermission = viewModel::requestShizukuPermission,
                                 onOpenShizukuApp = viewModel::openShizukuApp,
@@ -463,6 +476,36 @@ fun GameMacroApp(
                                 onSetPreferDirectMode = viewModel::setPreferDirectMode,
                                 onSetAutoFallback = viewModel::setAutoFallbackOnDisconnect,
                                 onCopiedMessage = viewModel::notifyCopied
+                            )
+                        }
+
+                        composable(
+                            route = ROUTE_HELP_PATTERN,
+                            arguments = listOf(
+                                navArgument("topic") {
+                                    type = NavType.StringType
+                                    defaultValue = HelpTopic.ALL.name
+                                }
+                            )
+                        ) { entry ->
+                            val initialTopic = entry.arguments?.getString("topic") ?: HelpTopic.ALL.name
+                            HelpScreen(
+                                initialTopicName = initialTopic,
+                                permissionStatus = permissionStatus,
+                                compatibilityReport = viewModel.compatibilityReport,
+                                directStatus = directStatus,
+                                onBack = { navController.popBackStack() },
+                                onLaunchUnifiedDock = {
+                                    viewModel.launchUnifiedDock()
+                                },
+                                onNavigateToRecord = { navigateTopLevel(ROUTE_RECORD) },
+                                onNavigateToFloating = { navigateTopLevel(ROUTE_FLOATING) },
+                                onNavigateToSettings = { navigateTopLevel(ROUTE_SETTINGS) },
+                                onOpenActivationCenter = {
+                                    navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
+                                },
+                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) }
                             )
                         }
 

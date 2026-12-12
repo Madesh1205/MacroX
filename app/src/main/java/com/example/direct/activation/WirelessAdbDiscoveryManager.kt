@@ -13,9 +13,11 @@ import kotlinx.coroutines.flow.update
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 enum class WirelessPairingPhase(val label: String) {
     IDLE("Ready"),
@@ -63,14 +65,33 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
         runCatching { context.getSystemService(Context.NSD_SERVICE) as? NsdManager }.getOrNull()
     }
 
-    private val resolveExecutor = Executors.newSingleThreadExecutor { r ->
+    private val resolveExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "macrox-nsd-resolve").apply { isDaemon = true }
     }
-    private val legacyResolveInFlight = AtomicBoolean(false)
+    private val legacyQueueLock = Any()
+    private val legacyResolveQueue = ArrayDeque<PendingLegacyResolve>()
+    private var legacyResolveActive: Boolean = false
+    private var legacyResolveGeneration: Long = 0L
+    private var legacyWatchdogFuture: ScheduledFuture<*>? = null
     private val activeInfoCallbacks = CopyOnWriteArrayList<NsdManager.ServiceInfoCallback>()
+
+    @Volatile
+    var onPairingEndpointDiscovered: ((String) -> Unit)? = null
+
+    @Volatile
+    private var activePairingServiceName: String? = null
+
+    @Volatile
+    private var activeConnectServiceName: String? = null
 
     private var pairingListener: NsdManager.DiscoveryListener? = null
     private var connectListener: NsdManager.DiscoveryListener? = null
+
+    private data class PendingLegacyResolve(
+        val manager: NsdManager,
+        val serviceInfo: NsdServiceInfo,
+        val isPairing: Boolean
+    )
 
     fun setPairedKeyReady(ready: Boolean) {
         _state.update { it.copy(isPairedKeyReady = ready) }
@@ -143,7 +164,13 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
             }
             activeInfoCallbacks.clear()
         }
-        legacyResolveInFlight.set(false)
+        synchronized(legacyQueueLock) {
+            legacyResolveQueue.clear()
+            legacyResolveActive = false
+            legacyResolveGeneration++
+            legacyWatchdogFuture?.cancel(false)
+            legacyWatchdogFuture = null
+        }
         _state.update {
             it.copy(
                 isScanning = false,
@@ -192,11 +219,13 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                         override fun onServiceUpdated(resolved: NsdServiceInfo) {
                             val chosen = selectBestAddress(resolved.hostAddresses) ?: return
                             val port = resolved.port
-                            if (port > 0) recordEndpoint(isPairing, formatEndpoint(chosen, port))
+                            if (port > 0) {
+                                recordEndpoint(isPairing, formatEndpoint(chosen, port), resolved.serviceName)
+                            }
                         }
 
                         override fun onServiceLost() {
-                            clearEndpoint(isPairing)
+                            clearEndpoint(isPairing, serviceInfo.serviceName)
                         }
 
                         override fun onServiceInfoCallbackUnregistered() = Unit
@@ -206,51 +235,104 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                         manager.registerServiceInfoCallback(serviceInfo, resolveExecutor, cb)
                     }
                 } else {
-                    resolveLegacySerialized(manager, serviceInfo, isPairing)
+                    enqueueLegacyResolve(manager, serviceInfo, isPairing)
                 }
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                clearEndpoint(isPairing)
+                clearEndpoint(isPairing, serviceInfo.serviceName)
             }
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun resolveLegacySerialized(
+    private fun enqueueLegacyResolve(
         manager: NsdManager,
         serviceInfo: NsdServiceInfo,
         isPairing: Boolean
     ) {
-        if (!legacyResolveInFlight.compareAndSet(false, true)) return
+        val shouldStart = synchronized(legacyQueueLock) {
+            if (legacyResolveQueue.size >= MAX_LEGACY_QUEUE) {
+                legacyResolveQueue.removeFirst()
+            }
+            legacyResolveQueue.addLast(PendingLegacyResolve(manager, serviceInfo, isPairing))
+            if (!legacyResolveActive) {
+                legacyResolveActive = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) {
+            drainNextLegacyResolve()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun drainNextLegacyResolve() {
+        var gen = 0L
+        val next: PendingLegacyResolve = synchronized(legacyQueueLock) {
+            val polled = legacyResolveQueue.pollFirst()
+            if (polled == null) {
+                legacyResolveActive = false
+                legacyWatchdogFuture?.cancel(false)
+                legacyWatchdogFuture = null
+                return
+            }
+            gen = ++legacyResolveGeneration
+            legacyWatchdogFuture?.cancel(false)
+            legacyWatchdogFuture = resolveExecutor.schedule({
+                onLegacyResolveFinished(gen)
+            }, LEGACY_RESOLVE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            polled
+        }
+
         resolveExecutor.execute {
-            runCatching {
-                manager.resolveService(
-                    serviceInfo,
+            val outcome = runCatching {
+                next.manager.resolveService(
+                    next.serviceInfo,
                     object : NsdManager.ResolveListener {
                         override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) {
-                            legacyResolveInFlight.set(false)
+                            onLegacyResolveFinished(gen)
                         }
 
                         override fun onServiceResolved(resolved: NsdServiceInfo) {
-                            legacyResolveInFlight.set(false)
-                            val addr = resolved.host ?: return
+                            val addr = resolved.host
                             val port = resolved.port
-                            if (port > 0) recordEndpoint(isPairing, formatEndpoint(addr, port))
+                            if (addr != null && port > 0) {
+                                recordEndpoint(next.isPairing, formatEndpoint(addr, port), resolved.serviceName)
+                            }
+                            onLegacyResolveFinished(gen)
                         }
                     }
                 )
-            }.onFailure {
-                legacyResolveInFlight.set(false)
+            }
+            if (outcome.isFailure) {
+                onLegacyResolveFinished(gen)
             }
         }
     }
 
-    private fun recordEndpoint(isPairing: Boolean, endpoint: String) {
+    private fun onLegacyResolveFinished(generation: Long) {
+        val advance = synchronized(legacyQueueLock) {
+            if (generation != legacyResolveGeneration) {
+                false
+            } else {
+                legacyWatchdogFuture?.cancel(false)
+                legacyWatchdogFuture = null
+                true
+            }
+        }
+        if (advance) {
+            drainNextLegacyResolve()
+        }
+    }
+
+    private fun recordEndpoint(isPairing: Boolean, endpoint: String, serviceName: String? = null) {
         val localIps = getLocalDeviceAddresses()
         val parsedHost = parseHostPort(endpoint)?.first
         val isLocal = parsedHost != null && (parsedHost in localIps || parsedHost == "127.0.0.1")
 
+        var notifiedPairingEndpoint: String? = null
         _state.update { current ->
             val existing = if (isPairing) current.pairingEndpoint else current.connectEndpoint
             val existingHost = existing?.let { parseHostPort(it)?.first }
@@ -261,6 +343,10 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
             }
 
             if (isPairing) {
+                if (!serviceName.isNullOrBlank()) activePairingServiceName = serviceName
+                if (endpoint != current.pairingEndpoint) {
+                    notifiedPairingEndpoint = endpoint
+                }
                 current.copy(
                     pairingEndpoint = endpoint,
                     statusNote = if (current.isBusy) {
@@ -270,6 +356,7 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                     }
                 )
             } else {
+                if (!serviceName.isNullOrBlank()) activeConnectServiceName = serviceName
                 current.copy(
                     connectEndpoint = endpoint,
                     statusNote = if (current.isBusy) {
@@ -282,18 +369,36 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                 )
             }
         }
+        notifiedPairingEndpoint?.let { ep ->
+            runCatching { onPairingEndpointDiscovered?.invoke(ep) }
+        }
     }
 
-    private fun clearEndpoint(isPairing: Boolean) {
+    private fun clearEndpoint(isPairing: Boolean, lostServiceName: String? = null) {
         _state.update { current ->
-            if (isPairing) current.copy(pairingEndpoint = null)
-            else current.copy(connectEndpoint = null)
+            if (isPairing) {
+                val activeName = activePairingServiceName
+                if (activeName != null && lostServiceName != null && activeName != lostServiceName) {
+                    return@update current
+                }
+                activePairingServiceName = null
+                current.copy(pairingEndpoint = null)
+            } else {
+                val activeName = activeConnectServiceName
+                if (activeName != null && lostServiceName != null && activeName != lostServiceName) {
+                    return@update current
+                }
+                activeConnectServiceName = null
+                current.copy(connectEndpoint = null)
+            }
         }
     }
 
     companion object {
         const val SERVICE_TYPE_PAIRING = "_adb-tls-pairing._tcp."
         const val SERVICE_TYPE_CONNECT = "_adb-tls-connect._tcp."
+        private const val MAX_LEGACY_QUEUE = 12
+        private const val LEGACY_RESOLVE_TIMEOUT_MS = 2_500L
 
         internal fun selectBestAddress(addresses: List<InetAddress>): InetAddress? {
             if (addresses.isEmpty()) return null

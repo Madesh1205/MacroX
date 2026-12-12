@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.gamemacro.kqvnpx"
     minSdk = 29
     targetSdk = 36
-    versionCode = 5
-    versionName = "1.3.1"
+    versionCode = 7
+    versionName = "1.3.3"
     buildConfigField("boolean", "DIRECT_MODE_ENABLED", "true")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

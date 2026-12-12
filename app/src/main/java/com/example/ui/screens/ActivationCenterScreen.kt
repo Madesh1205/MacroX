@@ -102,6 +102,7 @@ fun ActivationCenterScreen(
     notificationsGranted: Boolean = true,
     settings: AppSettings,
     onBack: () -> Unit,
+    onOpenHelp: () -> Unit = {},
     onActivateShizuku: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onOpenShizukuApp: () -> Unit,
@@ -200,7 +201,21 @@ fun ActivationCenterScreen(
                             )
                         }
                     }
-                    DirectStatePill(directStatus = directStatus)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onOpenHelp,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .testTag("activate_help_button")
+                        ) {
+                            Icon(
+                                imageVector = MacroXIcons.HelpOutline,
+                                contentDescription = "Direct Mode Tutorial and Help",
+                                tint = BrightPurple
+                            )
+                        }
+                        DirectStatePill(directStatus = directStatus)
+                    }
                 }
             }
 
@@ -666,6 +681,25 @@ private fun WirelessAdbChannelCard(
                         color = TextPrimary
                     )
                 }
+            }
+        }
+
+        AnimatedVisibility(visible = !wirelessState.isBusy && !wirelessState.lastError.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = StatusError.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, StatusError.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .testTag("wireless_error_banner")
+            ) {
+                Text(
+                    text = wirelessState.lastError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StatusError,
+                    modifier = Modifier.padding(12.dp)
+                )
             }
         }
 

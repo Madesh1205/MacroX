@@ -174,6 +174,20 @@ class WirelessPairingAndShizukuTest {
         assertTrue("Expected AEADBadTagException for mismatched 6-digit pairing PIN", tagRejected)
     }
 
+    @Test
+    fun aospPairingConstants_includeExpectedCStringNulTerminators() {
+        val labelBytes = Spake2Protocol.EXPORTED_KEY_LABEL.toByteArray(Charsets.US_ASCII)
+        val clientNameBytes = Spake2Protocol.CLIENT_NAME.toByteArray(Charsets.UTF_8)
+        val serverNameBytes = Spake2Protocol.SERVER_NAME.toByteArray(Charsets.UTF_8)
+
+        assertEquals(10, labelBytes.size)
+        assertEquals(0.toByte(), labelBytes.last())
+        assertEquals(16, clientNameBytes.size)
+        assertEquals(0.toByte(), clientNameBytes.last())
+        assertEquals(16, serverNameBytes.size)
+        assertEquals(0.toByte(), serverNameBytes.last())
+    }
+
     // -------------------------------------------------------------------------
     // 3. AdbTlsClient.pair: Real TLS 1.3 loopback pairing server (valid + wrong PIN)
     // -------------------------------------------------------------------------
@@ -235,6 +249,50 @@ class WirelessPairingAndShizukuTest {
             // Local validation check before opening socket
             val invalidCodeRes = adbTlsClient.pair("127.0.0.1", 5555, "123", clientIdentity)
             assertTrue(invalidCodeRes is AdbPairResult.Failed)
+        } finally {
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun adbTlsClient_pairRequestsNulTerminatedAdbLabelAndLaunchScriptUsesSafePkill() {
+        val observedLabels = CopyOnWriteArrayList<String>()
+        val client = AdbTlsClient { _, label, _ ->
+            observedLabels.add(label)
+            ByteArray(64) { 0x42 }
+        }
+        val tempDir = Files.createTempDirectory("macrox_label_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val clientIdentity = AdbKeyStore(File(tempDir, "c"), "macrox@c").getOrCreateIdentity()
+            val serverIdentity = AdbKeyStore(File(tempDir, "s"), "adbd@s").getOrCreateIdentity()
+            val ctx = buildServerSslContext(serverIdentity)
+            val srv = (ctx.serverSocketFactory.createServerSocket(0, 1, InetAddress.getLoopbackAddress()) as SSLServerSocket).apply {
+                enabledProtocols = arrayOf("TLSv1.3")
+                soTimeout = 5_000
+            }
+            val fut = executor.submit<ByteArray?> {
+                acceptAndRunPairingServer(srv, "246810", ByteArray(64) { 0x42 })
+            }
+            val res = client.pair("127.0.0.1", srv.localPort, "246810", clientIdentity, 5_000)
+            fut.get(5, TimeUnit.SECONDS)
+            srv.close()
+
+            assertTrue("Expected Paired, got $res", res is AdbPairResult.Paired)
+            assertEquals(listOf("adb-label\u0000"), observedLabels)
+
+            val script = AdbTlsClient.buildHelperLaunchScript(
+                appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                processTag = "macrox_direct_helper",
+                ipcPort = 47821,
+                channel = "SHIZUKU",
+                fallbackApkPath = "/data/app/base.apk"
+            )
+            assertTrue(script.contains("'[m]acrox_direct_helper'"))
+            assertTrue(script.contains("--channel SHIZUKU"))
+            assertTrue(script.contains("/data/app/base.apk"))
         } finally {
             executor.shutdownNow()
             tempDir.deleteRecursively()
@@ -504,7 +562,8 @@ class WirelessPairingAndShizukuTest {
 
         val manager = ShizukuActivationManager(
             packageName = UsbAdbActivationHelper.APP_PACKAGE,
-            versionCode = 4,
+            apkPath = "/data/app/mock/base.apk",
+            versionCode = 5,
             directEngine = directEngine,
             gateway = gateway,
             statusProbe = {
@@ -530,6 +589,118 @@ class WirelessPairingAndShizukuTest {
             assertFalse(manager.shizukuStatus.value.isActivating)
             assertNull(manager.shizukuStatus.value.lastError)
         } finally {
+            manager.close()
+            runningServer?.stop()
+            directEngine.close()
+        }
+    }
+
+    @Test
+    fun shizukuActivation_fallsBackToNewProcessWhenBothUserServiceAttemptsTimeOut() = runBlocking {
+        val fakeSink = object : DirectMotionEventSink {
+            override val isAvailable: Boolean = true
+            override val backendDescription: String = "FakeTestSink"
+            override fun injectFrame(
+                downTimeMs: Long,
+                eventTimeMs: Long,
+                actionMasked: Int,
+                actionIndex: Int,
+                pointers: List<DirectPointerPoint>
+            ): Boolean = true
+        }
+        val directEngine = DirectEngineClient(bootIdProvider = { "boot-test-2" })
+        var runningServer: DirectHelperServer? = null
+        var newProcessCalls = 0
+
+        val gateway = object : ShizukuBindGateway {
+            override fun buildUserServiceArgs(
+                packageName: String,
+                className: String,
+                daemon: Boolean,
+                tag: String,
+                processSuffix: String,
+                versionCode: Int
+            ): Any = daemon to tag
+
+            // Simulate an OEM ROM where UserService never calls onServiceConnected
+            override fun bindUserService(args: Any, conn: ServiceConnection) = Unit
+            override fun unbindUserService(args: Any, conn: ServiceConnection, remove: Boolean) = Unit
+            override fun isBinderAlive(binder: IBinder): Boolean = false
+            override fun startHelperOverBinder(binder: IBinder, requestedPort: Int, token: String) = 0 to "unused"
+            override fun stopHelperOverBinder(binder: IBinder) = Unit
+
+            override fun launchViaNewProcess(
+                packageName: String,
+                apkPath: String?,
+                helperClass: String,
+                processTag: String,
+                ipcPort: Int,
+                token: String
+            ): String? {
+                newProcessCalls++
+                val srv = DirectHelperServer(
+                    port = 0,
+                    sessionToken = token,
+                    capabilitiesProvider = {
+                        DirectCapabilities(
+                            canCaptureRawTouch = true,
+                            canInjectDirectTouch = true,
+                            touchDevicePath = "/dev/input/event2",
+                            axisMinX = 0,
+                            axisMaxX = 1080,
+                            axisMinY = 0,
+                            axisMaxY = 2400,
+                            helperUid = 2000,
+                            helperPid = 54321,
+                            bootId = "boot-test-2"
+                        )
+                    },
+                    touchInjector = DirectTouchInjector(fakeSink)
+                )
+                val boundPort = srv.start()
+                runningServer = srv
+                com.example.direct.DirectSessionRegistry.register(
+                    com.example.direct.RegisteredDirectSession(
+                        port = boundPort,
+                        token = token,
+                        pid = 54321,
+                        uid = 2000,
+                        bootId = "boot-test-2",
+                        channel = DirectActivationChannel.SHIZUKU
+                    )
+                )
+                return null
+            }
+        }
+
+        val manager = ShizukuActivationManager(
+            packageName = UsbAdbActivationHelper.APP_PACKAGE,
+            apkPath = "/data/app/mock/base.apk",
+            versionCode = 5,
+            directEngine = directEngine,
+            gateway = gateway,
+            statusProbe = {
+                ShizukuStatusSnapshot(
+                    isInstalled = true,
+                    isBinderRunning = true,
+                    isPermissionGranted = true,
+                    shizukuUid = 2000,
+                    statusDetail = "Ready"
+                )
+            },
+            bindTimeoutMs = 100L,
+            registerSystemListeners = false
+        )
+
+        try {
+            val result = manager.activateDirectHelper()
+            assertTrue("Expected Connected via Shizuku newProcess fallback, got $result", result is DirectConnectResult.Connected)
+            assertEquals(1, newProcessCalls)
+            assertEquals(DirectActivationChannel.SHIZUKU, directEngine.status.value.channel)
+            assertFalse(manager.shizukuStatus.value.isActivating)
+            assertNull(manager.shizukuStatus.value.lastError)
+        } finally {
+            com.example.direct.DirectSessionRegistry.clear()
             manager.close()
             runningServer?.stop()
             directEngine.close()

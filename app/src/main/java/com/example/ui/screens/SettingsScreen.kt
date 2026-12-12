@@ -76,6 +76,7 @@ fun SettingsScreen(
     directStatus: DirectEngineStatus = DirectEngineStatus(),
     isForegroundServiceActive: Boolean,
     onOpenActivationCenter: () -> Unit = {},
+    onOpenHelp: () -> Unit = {},
     onSetDefaultSpeed: (Float) -> Unit,
     onSetTurboZeroGap: (Boolean) -> Unit,
     onSetDefaultRepeatMode: (RepeatMode) -> Unit,
@@ -124,6 +125,15 @@ fun SettingsScreen(
             // 1. GENERAL
             item {
                 SettingsSection(title = "General") {
+                    SettingsRow(
+                        title = "Tutorial & Help Guide",
+                        subtitle = "Step-by-step instructions & troubleshooting FAQ",
+                        valueText = "Open",
+                        valueColor = BrightPurple,
+                        onClick = onOpenHelp,
+                        modifier = Modifier.testTag("settings_help_row")
+                    )
+                    SectionDivider()
                     SettingsRow(
                         title = "Theme",
                         subtitle = "Black & Electric Purple workspace",
