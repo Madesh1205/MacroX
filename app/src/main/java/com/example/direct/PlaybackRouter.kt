@@ -82,9 +82,14 @@ class PlaybackRouter(
             ) {
                 return directResult
             }
-            // If Direct Mode disconnected or failed mid-session and auto-fallback is enabled,
-            // route seamlessly to Accessibility playback if connected.
-            if (autoFallbackProvider() && accessibilityDispatcher.canDispatchGestures()) {
+            // H6 FIX: Only fall back to Accessibility for THIS batch if Direct injection failed
+            // BEFORE any pointer DOWN reached the OS. If ACTION_DOWN was already injected, never
+            // replay the same gesture a second time (subsequent batches will route via Accessibility).
+            if (directResult is GestureDispatchOutcome.Failed &&
+                !directResult.partiallyDispatched &&
+                autoFallbackProvider() &&
+                accessibilityDispatcher.canDispatchGestures()
+            ) {
                 return accessibilityDispatcher.dispatchBatch(batch, gestureId)
             }
             return directResult

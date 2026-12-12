@@ -14,40 +14,42 @@ MacroX v1.3 packages the Direct Helper entry point
 
 - Against MacroX v1.3+ (versionCode 4+):
   All four scripts (MacroX-Direct-Activate.bat, MacroX-Direct-Wireless-Activate.bat,
-  MacroX-Direct-Stop.bat, MacroX-Direct-Status.bat) launch, authenticate, verify,
-  and stop the Direct Helper over USB ADB or Android 11+ Wireless ADB.
+  MacroX-Direct-Stop.bat, MacroX-Direct-Status.bat) launch, authenticate, verify
+  both loopback IPC PING and MacroX Binder registration, and stop the helper
+  cleanly over USB ADB or Android 11+ Wireless ADB.
 - Against older MacroX v1.2 (versionCode 3):
-  The dynamic entry-point probe (`--check-entrypoint`) automatically detects that
-  v1.2 does not contain DirectHelperMain, exits with code 2, and reports that
-  Direct Mode is NOT active. Upgrade the phone APK to MacroX v1.3+.
+  Both the `versionCode >= 4` check and `--check-entrypoint` probe detect older
+  builds cleanly, exit with code 2, and never claim Direct Mode is active.
 
 
 FILES IN THIS TOOLKIT
 --------------------------------------------------------------------------------
 1. MacroX-Direct-Activate.bat
-   Activates the MacroX Direct Helper over USB ADB on Android 10+ (API 29+).
-   Checks ADB, rejects unauthorized/offline devices, supports single or
-   interactive multi-device selection, resolves the installed MacroX APK path
-   dynamically via `pm path`, probes the helper entry point, generates a fresh
-   256-bit CSPRNG session token, launches the helper with token passed over
-   stdin (never CLI arguments), and verifies both process PID and loopback IPC
-   PING before reporting success.
+   Activates MacroX Direct Helper over USB ADB on Android 10+ (API 29+).
+   - Detects ADB, rejects unauthorized/offline devices, supports multi-device selection.
+   - Verifies Android API >= 29, MacroX versionCode >= 4, and `--check-entrypoint`.
+   - Idempotent re-activation: preserves an already-verified running helper without
+     overwriting its key; stops stale helpers cleanly before launching fresh.
+   - Stages a 256-bit CSPRNG token privately into a `.tmp` file, passes it via stdin
+     (`--stdin-auth`), uses native `app_process --nice-name=macrox_direct_helper`,
+     forwards a dynamic PC port (`adb forward tcp:0 tcp:47821`), and verifies BOTH
+     authenticated `PING` and `macroxRegistered == true` before promoting the key
+     and reporting `[SUCCESS]`.
 
 2. MacroX-Direct-Stop.bat
-   Cleanly stops the Direct Helper by cancelling any active injected pointers,
-   sending an authenticated SHUTDOWN command over loopback IPC, verifying the
-   helper exited, and deleting the local session token file. Never force-stops
-   the MacroX app.
+   Cleanly stops the Direct Helper by sending `CANCEL_INJECTION` + `SHUTDOWN` over
+   a dynamic loopback forward, verifying process exit, and deleting the local key.
+   Never force-stops the MacroX app.
 
 3. MacroX-Direct-Status.bat
-   Reports connected device, Android version/API, MacroX installation and
-   version, helper entry-point availability, helper process PID, authenticated
-   IPC status, and overall Direct Mode status.
+   Reports connected device, Android version/API, MacroX version & versionCode,
+   helper entry-point availability, helper PID, authenticated IPC status, MacroX
+   Binder registration state, and overall Direct Mode status.
 
 4. MacroX-Direct-Wireless-Activate.bat
-   Activates the same Direct Helper over Android 11+ (API 30+) Wireless
-   Debugging using an already-authenticated official `adb pair` trust. Never
-   logs pairing codes, ADB private keys, or session tokens.
+   Activates the same Direct Helper over Android 11+ (API 30+) Wireless Debugging
+   with `--channel WIRELESS_ADB`, strict IPv4/port validation, idempotent re-run
+   protection, and verified Binder registration.
 
 5. README.txt
    This setup and troubleshooting guide.
@@ -58,110 +60,63 @@ PREREQUISITES (WINDOWS 10 / 11)
 1. Install Android SDK Platform-Tools (contains adb.exe):
    - Download official Android Platform-Tools from developer.android.com.
    - Extract to a folder such as C:\platform-tools and add it to Windows PATH
-     (or install via Android Studio SDK Manager, which places adb.exe in
+     (or install via Android Studio SDK Manager:
      %LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe — auto-detected).
 2. Install your phone manufacturer's Windows USB driver (Samsung, Xiaomi,
    OnePlus, Google USB Driver, etc.) if using USB activation.
 3. On your Android phone:
-   - Open Settings > About phone > tap "Build number" 7 times to unlock
-     Developer options.
-   - Open Settings > System > Developer options:
-       * Enable "USB debugging" (for USB activation).
-       * On Xiaomi / MIUI / HyperOS devices, also enable
-         "USB debugging (Security settings)" if Direct Playback injection is
-         blocked by OEM policy.
-       * For Wireless activation (Android 11+ only), enable "Wireless
-         debugging" while connected to the same Wi-Fi network as your PC.
+   - Open MacroX v1.3+ at least once (keep it open during PC activation so
+     Binder registration completes immediately).
+   - Enable Developer options > USB debugging (for USB activation).
+   - On Xiaomi / MIUI / HyperOS / ColorOS devices, also enable
+     "USB debugging (Security settings)" if Direct Playback injection is
+     blocked by OEM policy.
+   - For Wireless activation (Android 11+ only), enable "Wireless debugging"
+     while connected to the same Wi-Fi network as your PC.
 
 
 HOW TO USE — USB ADB ACTIVATION (ANDROID 10+)
 --------------------------------------------------------------------------------
 1. Connect your phone to your Windows 10/11 PC with a data-capable USB cable.
-2. Unlock your phone and tap "Allow" on the "Allow USB debugging?" prompt.
-3. Double-click `MacroX-Direct-Activate.bat` (or run it from Command Prompt).
-4. If multiple phones are connected, enter the number of the target phone.
-5. Wait for verification:
-   - On MacroX v1.2 (current baseline): Exits cleanly with [NOT YET OPERATIONAL]
-     and code 2 because DirectHelperMain is not packaged yet.
-   - On Direct Mode build: Verifies helper PID + authenticated loopback PING
-     and displays [SUCCESS]. You may then unplug USB.
+2. Unlock your phone, open MacroX, and accept "Allow USB debugging?".
+3. Run `MacroX-Direct-Activate.bat`.
+4. Wait for `[SUCCESS] MacroX Direct Helper is RUNNING, IPC-VERIFIED, and REGISTERED!`.
+5. You may now unplug USB. Re-activation is required after a phone reboot.
 
 
 HOW TO USE — WIRELESS ADB ACTIVATION (ANDROID 11+)
 --------------------------------------------------------------------------------
 1. Connect your phone and Windows PC to the SAME Wi-Fi network.
 2. On your phone: Settings > Developer options > Wireless debugging (ON).
-3. First-time pairing (only once per PC, using Android's official ADB flow):
+3. First-time pairing (only once per PC):
    - Tap "Pair device with pairing code" on your phone.
-   - Open Command Prompt on Windows and run:
-       adb pair <IP_ADDRESS>:<PAIRING_PORT>
-   - Enter the 6-digit pairing code when prompted by adb.
-4. Run `MacroX-Direct-Wireless-Activate.bat`.
+   - Run: `adb pair <IP_ADDRESS>:<PAIRING_PORT>` and enter the 6-digit code.
+4. Keep MacroX open on your phone and run `MacroX-Direct-Wireless-Activate.bat`.
 5. Enter the "IP address & Port" shown on the main Wireless debugging screen
-   (note: this connect port is DIFFERENT from the temporary pairing port).
-6. Once verified active, you can turn off Wireless debugging until the next
-   device reboot.
-
-
-HOW TO CHECK STATUS OR STOP DIRECT MODE
---------------------------------------------------------------------------------
-- Check status at any time:
-    Run `MacroX-Direct-Status.bat`
-- Stop Direct Helper cleanly (releases any active touches, keeps MacroX open):
-    Run `MacroX-Direct-Stop.bat`
-
-
-REBOOT & AUTOMATIC FALLBACK BEHAVIOR
---------------------------------------------------------------------------------
-- Android terminates all background shell (UID 2000) helper processes whenever
-  the phone restarts.
-- After a reboot, Direct Mode is inactive until you reactivate via Shizuku,
-  Wireless Debugging, or USB ADB.
-- MacroX automatically falls back to its standard Overlay Touch Pad (Android
-  10-13) / Accessibility Motion Capture (Android 14+) and Accessibility
-  playback so your saved macros and floating dock remain usable immediately.
+   (different from the temporary pairing port).
+6. Once verified registered, you may turn off Wireless debugging until reboot.
 
 
 SECURITY & PRIVACY SAFEGUARDS
 --------------------------------------------------------------------------------
-- Session tokens are generated with .NET Cryptographic RandomNumberGenerator
-  (256-bit / 32 random bytes).
-- Tokens are passed to `app_process` via standard input (--stdin-auth), NEVER
-  as command-line arguments (preventing leaks via `ps` or /proc/<pid>/cmdline).
-- Local session key files are stored only inside %LOCALAPPDATA%\MacroX with
-  NTFS permissions restricted exclusively to the current Windows user and are
-  deleted when `MacroX-Direct-Stop.bat` runs.
-- Neither pairing codes, ADB private keys, nor session tokens are printed to
-  the console or written to log files.
+- Session tokens are 256-bit (32 random bytes) generated by .NET CSPRNG and passed
+  via standard input (`--stdin-auth`), NEVER in CLI arguments.
+- Empty or malformed `--stdin-auth` tokens cause the helper to exit immediately
+  (code 2) rather than running with an unknown token.
+- Local session keys are stored only inside `%LOCALAPPDATA%\MacroX` with NTFS
+  permissions restricted to the current Windows user, staged atomically, and
+  deleted by `MacroX-Direct-Stop.bat`.
+- Neither pairing codes, ADB private keys, nor session tokens are printed or logged.
 
 
-INTEGRATION CONTRACT (FOR FUTURE IMPLEMENTATION PHASE)
+LAUNCH CONTRACT
 --------------------------------------------------------------------------------
-- Package Name       : com.aistudio.gamemacro.kqvnpx
-- Proposed Entry     : com.example.direct.helper.DirectHelperMain
-- Proposed Process   : macrox_direct_helper
-- Proposed IPC Bind  : 127.0.0.1:47821 (loopback-only)
-- Entry Probe Flag   : --check-entrypoint  -> stdout: MACROX_DIRECT_HELPER_READY
+- Package Name       : com.aistudio.gamemacro.kqvnpx (versionCode >= 4)
+- Helper Entry Class : com.example.direct.helper.DirectHelperMain
+- Native Process Tag : --nice-name=macrox_direct_helper (before class name)
+- Loopback IPC Bind  : 127.0.0.1:47821 (SO_REUSEADDR, loopback-only)
+- Local PC Forward   : `adb forward tcp:0 tcp:47821` (dynamic ephemeral PC port)
+- Entry Probe Flag   : --check-entrypoint -> stdout: MACROX_DIRECT_HELPER_READY
 - Launch Flags       : --daemon --bind 127.0.0.1 --port 47821 --stdin-auth
-                       --nice-name macrox_direct_helper
-- IPC Control Frames : JSON-line allowlisted commands authenticated with
-                       constant-time token verification (PING, CANCEL_INJECTION,
-                       SHUTDOWN, etc.). No arbitrary shell command exists.
-
-
-TROUBLESHOOTING
---------------------------------------------------------------------------------
-- "adb.exe not found":
-  Install Android Platform Tools and add its folder to Windows PATH.
-- "Device is UNAUTHORIZED":
-  Unlock your phone screen, accept "Allow USB debugging", and retry.
-- "Device is OFFLINE":
-  Reconnect USB cable, switch USB mode to File Transfer (MTP), or run
-  `adb kill-server` followed by `adb start-server`.
-- "NOT YET OPERATIONAL / DirectHelperMain not found":
-  Expected on MacroX v1.2. Wait until the Direct Mode MacroX APK is built and
-  installed on the phone.
-- "Wireless ADB connection not authorized":
-  Run `adb pair <IP>:<PAIR_PORT>` once from Command Prompt first, then enter
-  the main Wireless debugging connect `IP:PORT` in the wireless script.
+                       --channel USB_ADB|WIRELESS_ADB
 ================================================================================

@@ -45,7 +45,11 @@ import com.example.accessibility.AccessibilityServiceBridge
 import com.example.direct.ActivePlaybackBackend
 import com.example.direct.ActiveRecordingPipeline
 import com.example.direct.DirectConnectionState
+import com.example.direct.DirectDockTouchFilter
 import com.example.direct.DirectEngineStatus
+import com.example.direct.DirectTouchEventFrame
+import com.example.direct.DockScreenBounds
+import com.example.direct.RecordingFallbackHooks
 import com.example.model.AppSettings
 import com.example.model.DockEdge
 import com.example.model.FloatingButtonConfig
@@ -66,6 +70,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -212,6 +218,9 @@ class FloatingOverlayService : Service() {
     private var a11yDisconnectObserverJob: Job? = null
     private var directStatusObserverJob: Job? = null
     private var directCaptureControlJob: Job? = null
+    private var directFrameConsumerJob: Job? = null
+    private var directFrameChannel: Channel<DirectTouchEventFrame>? = null
+    private val directDockTouchFilter = DirectDockTouchFilter()
 
     private val autoHideController: DockAutoHideController by lazy {
         DockAutoHideController(scope = serviceScope) {
@@ -403,6 +412,15 @@ class FloatingOverlayService : Service() {
         super.onConfigurationChanged(newConfig)
         val (width, height) = getScreenDimensions()
         container.recordingEngine.updateDisplayMetrics(width, height, newConfig.orientation)
+        // H1 FIX: Propagate display size & rotation updates to active Direct Helper ProtocolBParser
+        if (isDirectPassiveRecording && isDirectCaptureStreaming) {
+            val rotation = currentDisplayRotation()
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching {
+                    container.directCoordinator.directEngine.updateDisplay(width, height, rotation)
+                }
+            }
+        }
 
         dockRootContainer?.let { root ->
             dockParams?.let { params ->
@@ -576,11 +594,14 @@ class FloatingOverlayService : Service() {
                 updateDirectStatusPill(directStatus)
                 if (wasDirectActive && !directStatus.isActive) {
                     if (isDirectPassiveRecording && dockState == DockState.DOCK_RECORDING) {
-                        val preservedCount = container.recordingRouter.handleDirectDisconnectDuringRecording(
-                            container.recordingEngine
-                        )
                         isDirectPassiveRecording = false
-                        isDirectCaptureStreaming = false
+                        stopDirectPassiveCaptureAsync()
+                        val preservedCount = container.recordingRouter.handleDirectDisconnectDuringRecording(
+                            recordingEngine = container.recordingEngine,
+                            fallbackMode = recMode,
+                            hooks = recordingFallbackHooks
+                        )
+                        lastCaptureLayerMode = null
                         lastCaptureLayerActive = false
                         updateRecordingCaptureLayer()
                         Toast.makeText(
@@ -1669,97 +1690,11 @@ class FloatingOverlayService : Service() {
             orientation = resources.configuration.orientation
         )
 
-        if (isDirectPassiveRecording) {
-            // Direct Mode passive capture: reads raw touchscreen events without blocking game touch
-            // and NEVER invokes LiveTouchEchoCoordinator or Accessibility motion interception.
-            container.recordingEngine.setOnGestureClusterCompleted(null)
-            AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
-            AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
-        } else if (effectiveMode == RecordingMode.OVERLAY_CAPTURE) {
-            // Android 10-13 (and optional Android 14+) Overlay Touch Pad pipeline:
-            // Dedicated parent job for this recording session's FIFO echo queue.
-            liveEchoSessionJob = SupervisorJob(serviceScope.coroutineContext[Job])
-            AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
-
-            container.recordingEngine.setOnGestureClusterCompleted { clusterStrokes ->
-                if (isDirectPassiveRecording || recMode != RecordingMode.OVERLAY_CAPTURE) return@setOnGestureClusterCompleted
-                if (dockState != DockState.DOCK_RECORDING || isSavingRecording) return@setOnGestureClusterCompleted
-                if (!currentSettings.liveTouchEchoEnabled) return@setOnGestureClusterCompleted
-
-                val echoParent = liveEchoSessionJob?.takeIf { it.isActive }
-                    ?: SupervisorJob(serviceScope.coroutineContext[Job]).also { liveEchoSessionJob = it }
-                val (w, h) = getScreenDimensions()
-                // Post onto non-immediate Dispatchers.Main so TouchTrailOverlayView.onTouchEvent(ACTION_UP)
-                // finishes returning to ViewRootImpl BEFORE WindowManager.updateViewLayout() suspends the pad.
-                serviceScope.launch(echoParent + Dispatchers.Main) {
-                    val outcome = liveTouchEchoCoordinator.echoClusterSerialized(
-                        strokes = clusterStrokes,
-                        screenWidth = w,
-                        screenHeight = h,
-                        echoEnabled = currentSettings.liveTouchEchoEnabled
-                    )
-                    when (outcome) {
-                        LiveEchoOutcome.Echoed,
-                        LiveEchoOutcome.SkippedDisabled,
-                        LiveEchoOutcome.SkippedEmpty -> Unit
-
-                        LiveEchoOutcome.SkippedDisconnected -> {
-                            if (!hasShownEchoA11yNotice) {
-                                hasShownEchoA11yNotice = true
-                                Toast.makeText(
-                                    this@FloatingOverlayService,
-                                    "Enable Accessibility Service for Live Touch Echo into games (gestures still saved).",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-
-                        LiveEchoOutcome.SkippedAlreadyEchoing -> {
-                            Log.w(TAG, "Live Touch Echo skipped overlapping request")
-                        }
-
-                        is LiveEchoOutcome.OverlayUpdateFailed -> {
-                            Log.e(TAG, "[${outcome.gestureId}] Echo failed updating overlay: ${outcome.reason}")
-                        }
-
-                        is LiveEchoOutcome.RejectedBySystem -> {
-                            Log.w(TAG, "[${outcome.gestureId}] Echo rejected by dispatchGesture(): ${outcome.reason}")
-                        }
-
-                        is LiveEchoOutcome.Cancelled -> {
-                            Log.w(TAG, "[${outcome.gestureId}] Echo cancelled: ${outcome.reason}")
-                        }
-
-                        is LiveEchoOutcome.TimedOut -> {
-                            Log.e(TAG, "[${outcome.gestureId}] Echo callback timed out: ${outcome.reason}")
-                        }
-
-                        is LiveEchoOutcome.DispatchFailed -> {
-                            Log.e(TAG, "[${outcome.gestureId}] Echo dispatch failed: ${outcome.reason}")
-                        }
-                    }
-                }
-            }
-        } else {
-            // Android 14+ Accessibility Motion Capture pipeline:
-            // Strictly isolated — NEVER invoke LiveTouchEchoCoordinator in this mode.
-            container.recordingEngine.setOnGestureClusterCompleted(null)
-            // Register unified dock screen bounds so Android 14+ motion interception never blocks dock buttons
-            AccessibilityServiceBridge.registerToolbarInterceptHandler(
-                boundsProvider = { getUnifiedDockScreenRect() },
-                onToolbarTap = { rawX, rawY ->
-                    serviceScope.launch {
-                        handleDockTapDuringApi34Capture(rawX, rawY)
-                    }
-                }
-            )
-            if (AccessibilityServiceBridge.isTouchExplorationActive()) {
-                Log.w(
-                    TAG,
-                    "System Touch Exploration is active — Android 14+ will NOT deliver SOURCE_TOUCHSCREEN to onMotionEvent()."
-                )
-            }
-        }
+        container.recordingRouter.applyPipelineHooks(
+            isDirectPassive = isDirectPassiveRecording,
+            fallbackMode = effectiveMode,
+            hooks = recordingFallbackHooks
+        )
 
         transitionDockState(DockState.DOCK_RECORDING)
         startAsForeground(isRecording = true)
@@ -1971,8 +1906,32 @@ class FloatingOverlayService : Service() {
 
             if (shouldCapture && !isDirectCaptureStreaming) {
                 isDirectCaptureStreaming = true
+                directDockTouchFilter.reset()
                 val (w, h) = getScreenDimensions()
                 val rotation = currentDisplayRotation()
+
+                // M2 FIX: Bounded single-consumer channel prevents per-frame coroutine allocation
+                // and preserves strict FIFO frame order onto Main thread.
+                directFrameConsumerJob?.cancel()
+                directFrameChannel?.close()
+                val frameChannel = Channel<DirectTouchEventFrame>(
+                    capacity = DIRECT_FRAME_CHANNEL_CAPACITY,
+                    onBufferOverflow = BufferOverflow.DROP_OLDEST
+                )
+                directFrameChannel = frameChannel
+                directFrameConsumerJob = serviceScope.launch(Dispatchers.Main.immediate) {
+                    for (rawFrame in frameChannel) {
+                        if (!isDirectPassiveRecording) continue
+                        val dockBounds = getUnifiedDockScreenRect()?.let { r ->
+                            DockScreenBounds(r.left, r.top, r.right, r.bottom)
+                        }
+                        val sanitized = directDockTouchFilter.filter(rawFrame, dockBounds)
+                        if (sanitized != null) {
+                            container.recordingRouter.forwardDirectFrame(container.recordingEngine, sanitized)
+                        }
+                    }
+                }
+
                 directCaptureControlJob?.cancel()
                 directCaptureControlJob = serviceScope.launch {
                     val startResult = container.directCoordinator.directEngine.startCapture(
@@ -1980,27 +1939,45 @@ class FloatingOverlayService : Service() {
                         displayHeight = h,
                         displayRotation = rotation,
                         onFrame = { frame ->
-                            // Ignore touches directly on top of the floating dock itself
-                            val dockRect = getUnifiedDockScreenRect()
-                            val firstPt = frame.pointers.firstOrNull()
-                            val onDock = firstPt != null &&
-                                dockRect?.contains(firstPt.x.toInt(), firstPt.y.toInt()) == true &&
-                                frame.actionMasked == MotionEvent.ACTION_DOWN
-                            if (!onDock && isDirectPassiveRecording) {
-                                serviceScope.launch(Dispatchers.Main.immediate) {
-                                    container.recordingRouter.forwardDirectFrame(container.recordingEngine, frame)
-                                }
+                            if (isDirectPassiveRecording) {
+                                frameChannel.trySend(frame)
                             }
                         },
                         onDisconnected = { reason ->
                             Log.w(TAG, "Direct passive capture disconnected: $reason")
+                            serviceScope.launch(Dispatchers.Main.immediate) {
+                                if (isDirectPassiveRecording && dockState == DockState.DOCK_RECORDING) {
+                                    isDirectPassiveRecording = false
+                                    stopDirectPassiveCaptureAsync()
+                                    val preserved = container.recordingRouter.handleDirectDisconnectDuringRecording(
+                                        recordingEngine = container.recordingEngine,
+                                        fallbackMode = recMode,
+                                        hooks = recordingFallbackHooks
+                                    )
+                                    lastCaptureLayerMode = null
+                                    lastCaptureLayerActive = false
+                                    updateRecordingCaptureLayer()
+                                    Toast.makeText(
+                                        this@FloatingOverlayService,
+                                        "Direct capture stopped ($reason) — paused with $preserved gestures preserved.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
                         }
                     )
                     if (startResult.isFailure) {
-                        isDirectCaptureStreaming = false
                         isDirectPassiveRecording = false
-                        container.recordingEngine.pauseRecording()
+                        stopDirectPassiveCaptureAsync()
                         withContext(Dispatchers.Main) {
+                            // C2 FIX: Restore Android 10-13 Live Echo OR Android 14+ Toolbar Intercept
+                            container.recordingRouter.handleDirectDisconnectDuringRecording(
+                                recordingEngine = container.recordingEngine,
+                                fallbackMode = recMode,
+                                hooks = recordingFallbackHooks
+                            )
+                            lastCaptureLayerMode = null
+                            lastCaptureLayerActive = false
                             Toast.makeText(
                                 this@FloatingOverlayService,
                                 "Direct passive capture unavailable on this device — fell back to standard recording.",
@@ -2062,7 +2039,114 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private val recordingFallbackHooks = object : RecordingFallbackHooks {
+        override fun configureDirectPassive() {
+            liveEchoSessionJob?.cancel()
+            liveEchoSessionJob = null
+            container.recordingEngine.setOnGestureClusterCompleted(null)
+            AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
+            AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
+        }
+
+        override fun configureOverlayPadWithEcho() {
+            // Android 10-13 (and optional Android 14+) Overlay Touch Pad pipeline:
+            // Dedicated parent job for this recording session's FIFO echo queue.
+            liveEchoSessionJob?.cancel()
+            liveEchoSessionJob = SupervisorJob(serviceScope.coroutineContext[Job])
+            AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
+            AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
+
+            container.recordingEngine.setOnGestureClusterCompleted { clusterStrokes ->
+                if (isDirectPassiveRecording || recMode != RecordingMode.OVERLAY_CAPTURE) return@setOnGestureClusterCompleted
+                if (dockState != DockState.DOCK_RECORDING || isSavingRecording) return@setOnGestureClusterCompleted
+                if (!currentSettings.liveTouchEchoEnabled) return@setOnGestureClusterCompleted
+
+                val echoParent = liveEchoSessionJob?.takeIf { it.isActive }
+                    ?: SupervisorJob(serviceScope.coroutineContext[Job]).also { liveEchoSessionJob = it }
+                val (w, h) = getScreenDimensions()
+                // Post onto non-immediate Dispatchers.Main so TouchTrailOverlayView.onTouchEvent(ACTION_UP)
+                // finishes returning to ViewRootImpl BEFORE WindowManager.updateViewLayout() suspends the pad.
+                serviceScope.launch(echoParent + Dispatchers.Main) {
+                    val outcome = liveTouchEchoCoordinator.echoClusterSerialized(
+                        strokes = clusterStrokes,
+                        screenWidth = w,
+                        screenHeight = h,
+                        echoEnabled = currentSettings.liveTouchEchoEnabled
+                    )
+                    when (outcome) {
+                        LiveEchoOutcome.Echoed,
+                        LiveEchoOutcome.SkippedDisabled,
+                        LiveEchoOutcome.SkippedEmpty -> Unit
+
+                        LiveEchoOutcome.SkippedDisconnected -> {
+                            if (!hasShownEchoA11yNotice) {
+                                hasShownEchoA11yNotice = true
+                                Toast.makeText(
+                                    this@FloatingOverlayService,
+                                    "Enable Accessibility Service for Live Touch Echo into games (gestures still saved).",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+
+                        LiveEchoOutcome.SkippedAlreadyEchoing -> {
+                            Log.w(TAG, "Live Touch Echo skipped overlapping request")
+                        }
+
+                        is LiveEchoOutcome.OverlayUpdateFailed -> {
+                            Log.e(TAG, "[${outcome.gestureId}] Echo failed updating overlay: ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.RejectedBySystem -> {
+                            Log.w(TAG, "[${outcome.gestureId}] Echo rejected by dispatchGesture(): ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.Cancelled -> {
+                            Log.w(TAG, "[${outcome.gestureId}] Echo cancelled: ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.TimedOut -> {
+                            Log.e(TAG, "[${outcome.gestureId}] Echo callback timed out: ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.DispatchFailed -> {
+                            Log.e(TAG, "[${outcome.gestureId}] Echo dispatch failed: ${outcome.reason}")
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun configureAccessibilityMotionWithToolbarIntercept() {
+            // Android 14+ Accessibility Motion Capture pipeline:
+            // Strictly isolated — NEVER invoke LiveTouchEchoCoordinator in this mode.
+            liveEchoSessionJob?.cancel()
+            liveEchoSessionJob = null
+            container.recordingEngine.setOnGestureClusterCompleted(null)
+            // Register unified dock screen bounds so Android 14+ motion interception never blocks dock buttons
+            AccessibilityServiceBridge.registerToolbarInterceptHandler(
+                boundsProvider = { getUnifiedDockScreenRect() },
+                onToolbarTap = { rawX, rawY ->
+                    serviceScope.launch {
+                        handleDockTapDuringApi34Capture(rawX, rawY)
+                    }
+                }
+            )
+            if (AccessibilityServiceBridge.isTouchExplorationActive()) {
+                Log.w(
+                    TAG,
+                    "System Touch Exploration is active — Android 14+ will NOT deliver SOURCE_TOUCHSCREEN to onMotionEvent()."
+                )
+            }
+        }
+    }
+
     private fun stopDirectPassiveCaptureAsync() {
+        directFrameConsumerJob?.cancel()
+        directFrameConsumerJob = null
+        directFrameChannel?.close()
+        directFrameChannel = null
+        directDockTouchFilter.reset()
         if (!isDirectCaptureStreaming) return
         isDirectCaptureStreaming = false
         directCaptureControlJob?.cancel()
@@ -3037,6 +3121,7 @@ class FloatingOverlayService : Service() {
         private const val TAG = "FloatingOverlayService"
         private const val CHANNEL_ID = "macrox_overlay_channel"
         private const val NOTIFICATION_ID = 4201
+        private const val DIRECT_FRAME_CHANNEL_CAPACITY = 256
 
         private const val EDGE_TAB_WIDTH_DP = 18
         private const val EDGE_TAB_HEIGHT_DP = 60

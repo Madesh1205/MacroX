@@ -4,25 +4,19 @@ import android.os.Binder
 import android.os.Parcel
 import android.os.Process
 import com.example.direct.DirectCapabilities
-import com.example.direct.DirectEngineStatus
-import com.example.direct.capture.TouchAxisCalibration
-import com.example.direct.capture.TouchscreenDeviceProber
 import com.example.direct.helper.AndroidInputManagerSink
 import com.example.direct.helper.DirectHelperServer
 import com.example.direct.helper.DirectTouchInjector
-import com.example.direct.helper.RawTouchStreamSource
+import com.example.direct.helper.GetEventTouchStreamSource
 import com.example.direct.protocol.DirectIpcProtocol
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Shizuku UserService entry point running inside a privileged UID 2000 (shell) or UID 0 (root)
  * process spawned by `Shizuku.bindUserService()`.
  *
- * Launches the EXACT same shared [DirectHelperServer], [DirectTouchInjector], and passive
- * `getevent` touchscreen reader as USB ADB and Wireless ADB activation, keeping one unified
+ * Launches the EXACT same shared [DirectHelperServer], [DirectTouchInjector], and
+ * [GetEventTouchStreamSource] as USB ADB and Wireless ADB activation, keeping one unified
  * Direct Helper engine across all three channels.
  */
 class ShizukuDirectUserService : Binder() {
@@ -33,7 +27,7 @@ class ShizukuDirectUserService : Binder() {
         when (code) {
             TRANSACTION_START_HELPER -> {
                 data.enforceInterface(INTERFACE_DESCRIPTOR)
-                val requestedPort = data.readInt().coerceIn(1024, 65535)
+                val requestedPort = data.readInt().coerceIn(0, 65535)
                 val token = data.readString().orEmpty()
                 if (!DirectIpcProtocol.isValidTokenFormat(token)) {
                     reply?.writeNoException()
@@ -69,7 +63,15 @@ class ShizukuDirectUserService : Binder() {
                 data.enforceInterface(INTERFACE_DESCRIPTOR)
                 stopSharedHelper()
                 reply?.writeNoException()
-                System.exit(0)
+                // M6 FIX: Exit asynchronously AFTER returning from onTransact so the Binder
+                // reply parcel reaches Shizuku client cleanly without DeadObjectException.
+                Thread({
+                    runCatching { Thread.sleep(100L) }
+                    System.exit(0)
+                }, "macrox-shizuku-exit").apply {
+                    isDaemon = true
+                    start()
+                }
                 return true
             }
         }
@@ -84,32 +86,50 @@ class ShizukuDirectUserService : Binder() {
             val bootId = runCatching {
                 File("/proc/sys/kernel/random/boot_id").readText(Charsets.UTF_8).trim()
             }.getOrDefault("")
-            val calibration = probeTouchscreen()
+            val probeResult = GetEventTouchStreamSource.probeTouchscreenDevice()
             val sink = AndroidInputManagerSink()
             val injector = DirectTouchInjector(sink = sink)
-            val touchSource = ShizukuGetEventSource(calibration)
-            val caps = DirectCapabilities(
-                canCaptureRawTouch = calibration != null && calibration.isValid,
-                canInjectDirectTouch = injector.isAvailable && (uid == 2000 || uid == 0),
-                touchDevicePath = calibration?.devicePath,
-                axisMinX = calibration?.minX ?: 0,
-                axisMaxX = calibration?.maxX ?: 0,
-                axisMinY = calibration?.minY ?: 0,
-                axisMaxY = calibration?.maxY ?: 0,
-                helperUid = uid,
-                helperPid = pid,
-                bootId = bootId,
-                protocolVersion = DirectIpcProtocol.PROTOCOL_VERSION
-            )
+            val touchSource = GetEventTouchStreamSource(initialProbe = probeResult)
 
-            val newServer = DirectHelperServer(
-                port = port,
-                sessionToken = token,
-                capabilitiesProvider = { caps },
-                touchInjector = injector,
-                rawTouchSource = touchSource
-            )
-            val boundPort = newServer.start()
+            val buildServer = { targetPort: Int ->
+                DirectHelperServer(
+                    port = targetPort,
+                    sessionToken = token,
+                    capabilitiesProvider = {
+                        val cal = touchSource.calibration
+                        DirectCapabilities(
+                            canCaptureRawTouch = cal != null && cal.isValid,
+                            canInjectDirectTouch = injector.isAvailable && (uid == 2000 || uid == 0),
+                            touchDevicePath = cal?.devicePath,
+                            axisMinX = cal?.minX ?: 0,
+                            axisMaxX = cal?.maxX ?: 0,
+                            axisMinY = cal?.minY ?: 0,
+                            axisMaxY = cal?.maxY ?: 0,
+                            helperUid = uid,
+                            helperPid = pid,
+                            bootId = bootId,
+                            protocolVersion = DirectIpcProtocol.PROTOCOL_VERSION,
+                            captureDiagnostic = touchSource.lastDiagnostic,
+                            injectDiagnostic = injector.diagnosticNote
+                        )
+                    },
+                    touchInjector = injector,
+                    rawTouchSource = touchSource,
+                    macroxRegisteredProvider = { true }
+                )
+            }
+
+            // M1: Try requested port first, fall back to an ephemeral loopback port if occupied
+            val newServer = buildServer(port)
+            val boundPort = try {
+                newServer.start()
+            } catch (_: Throwable) {
+                if (port == 0) throw IllegalStateException("Failed to bind ephemeral loopback port.")
+                val fallbackServer = buildServer(0)
+                val p = fallbackServer.start()
+                server = fallbackServer
+                return p to bootId
+            }
             server = newServer
             boundPort to bootId
         } catch (e: Throwable) {
@@ -120,56 +140,6 @@ class ShizukuDirectUserService : Binder() {
     private fun stopSharedHelper() {
         runCatching { server?.stop() }
         server = null
-    }
-
-    private fun probeTouchscreen(): TouchAxisCalibration? {
-        return runCatching {
-            val proc = ProcessBuilder("getevent", "-pl").redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            proc.waitFor()
-            TouchscreenDeviceProber.parseGetEventDevices(out)
-        }.getOrNull()
-    }
-
-    private class ShizukuGetEventSource(
-        override val calibration: TouchAxisCalibration?
-    ) : RawTouchStreamSource {
-        private val procRef = AtomicReference<java.lang.Process?>(null)
-        private val threadRef = AtomicReference<Thread?>(null)
-
-        override fun startReading(onLine: (String) -> Unit, onError: (String) -> Unit): Boolean {
-            val dev = calibration?.devicePath ?: return false
-            stopReading()
-            return try {
-                val proc = ProcessBuilder("getevent", "-lt", dev).redirectErrorStream(true).start()
-                procRef.set(proc)
-                val t = Thread({
-                    try {
-                        BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { r ->
-                            while (true) {
-                                val line = r.readLine() ?: break
-                                onLine(line)
-                            }
-                        }
-                    } catch (e: Throwable) {
-                        if (procRef.get() != null) onError(e.message ?: "Touch read stopped.")
-                    }
-                }, "macrox-shizuku-getevent").apply {
-                    isDaemon = true
-                    start()
-                }
-                threadRef.set(t)
-                true
-            } catch (e: Throwable) {
-                onError(e.message ?: "Failed to open getevent.")
-                false
-            }
-        }
-
-        override fun stopReading() {
-            procRef.getAndSet(null)?.let { runCatching { it.destroy() } }
-            threadRef.getAndSet(null)?.interrupt()
-        }
     }
 
     companion object {

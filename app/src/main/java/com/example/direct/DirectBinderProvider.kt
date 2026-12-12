@@ -65,7 +65,9 @@ class DirectBinderProvider : ContentProvider() {
         }
 
         val pid = extras.getInt("pid", -1)
-        val uid = extras.getInt("uid", callingUid)
+        // Security (M4): Always record the kernel-verified Binder calling UID rather than
+        // trusting a client-supplied bundle integer.
+        val uid = callingUid
         val bootId = extras.getString("bootId").orEmpty()
         val channel = extras.getString("channel")?.let { raw ->
             runCatching { DirectActivationChannel.valueOf(raw) }.getOrNull()

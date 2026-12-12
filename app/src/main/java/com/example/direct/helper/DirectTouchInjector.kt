@@ -2,6 +2,7 @@ package com.example.direct.helper
 
 import android.os.Build
 import android.os.SystemClock
+import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
@@ -10,6 +11,8 @@ import com.example.direct.protocol.DirectInjectPoint
 import com.example.direct.protocol.DirectInjectStroke
 import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.ceil
 
 /**
@@ -20,6 +23,9 @@ import kotlin.math.ceil
 interface DirectMotionEventSink {
     val isAvailable: Boolean
     val backendDescription: String
+    val diagnosticNote: String
+        get() = if (isAvailable) backendDescription else "InputManager injection backend unavailable."
+
     fun injectFrame(
         downTimeMs: Long,
         eventTimeMs: Long,
@@ -34,17 +40,21 @@ interface DirectMotionEventSink {
  * - Android 14+ (API 34+): `android.hardware.input.InputManagerGlobal.getInstance().injectInputEvent(...)`
  * - Android 10–13 (API 29–33): `android.hardware.input.InputManager.getInstance().injectInputEvent(...)`
  *
- * Requires `android.permission.INJECT_EVENTS` (granted to ADB shell UID 2000 / root UID 0).
+ * Applies `Display.DEFAULT_DISPLAY` via reflection where supported for multi-display/foldable
+ * correctness, and requires `android.permission.INJECT_EVENTS` (UID 2000 shell / UID 0 root).
  */
 class AndroidInputManagerSink : DirectMotionEventSink {
     private val managerInstance: Any?
     private val injectMethod: Method?
+    private val setDisplayIdMethod: Method?
     override val backendDescription: String
+    override val diagnosticNote: String
 
     init {
         var instance: Any? = null
         var method: Method? = null
         var desc = "Unavailable"
+        val errors = ArrayList<String>()
         val classCandidates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             listOf("android.hardware.input.InputManagerGlobal", "android.hardware.input.InputManager")
         } else {
@@ -66,14 +76,27 @@ class AndroidInputManagerSink : DirectMotionEventSink {
                     method = inject
                     desc = className.substringAfterLast('.')
                     break
+                } else {
+                    errors.add("$className.getInstance() returned null")
                 }
-            } catch (_: Throwable) {
-                // Try next candidate
+            } catch (t: Throwable) {
+                errors.add("$className: ${t.javaClass.simpleName}(${t.message.orEmpty()})")
             }
         }
         managerInstance = instance
         injectMethod = method
         backendDescription = desc
+        setDisplayIdMethod = runCatching {
+            MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType).apply {
+                isAccessible = true
+            }
+        }.getOrNull()
+        diagnosticNote = if (instance != null && method != null) {
+            val dispTag = if (setDisplayIdMethod != null) "displayId=DEFAULT_DISPLAY" else "displayId=implicit"
+            "$desc ready ($dispTag; OEM security toggles are validated on first touch injection)"
+        } else {
+            "InputManager reflection failed: ${errors.joinToString("; ")}"
+        }
     }
 
     override val isAvailable: Boolean
@@ -131,6 +154,11 @@ class AndroidInputManagerSink : DirectMotionEventSink {
             0
         ) ?: return false
 
+        // Ensure synthesized touch frames target the default display on foldables/multi-display devices
+        setDisplayIdMethod?.let { setDisp ->
+            runCatching { setDisp.invoke(motionEvent, Display.DEFAULT_DISPLAY) }
+        }
+
         return try {
             val result = method.invoke(inst, motionEvent, INJECT_INPUT_EVENT_MODE_ASYNC)
             result as? Boolean ?: false
@@ -148,13 +176,18 @@ class AndroidInputManagerSink : DirectMotionEventSink {
 
 sealed class DirectInjectResult {
     data object Completed : DirectInjectResult()
-    data object Cancelled : DirectInjectResult()
-    data class Failed(val reason: String) : DirectInjectResult()
+    data class Cancelled(val dispatchedAnyPointer: Boolean = true) : DirectInjectResult()
+    data class Failed(
+        val reason: String,
+        val dispatchedAnyPointer: Boolean = false
+    ) : DirectInjectResult()
 }
 
 /**
- * Synthesizes accurate multi-pointer touch timelines from [DirectInjectStroke] batches and
- * guarantees clean release of every active injected pointer on cancellation, error, or shutdown.
+ * Synthesizes accurate multi-pointer touch timelines from [DirectInjectStroke] batches,
+ * serializes concurrent batches via a fair [ReentrantLock], tracks whether any pointer
+ * reached the OS (`dispatchedAnyPointer`) so callers never replay partially injected gestures,
+ * and guarantees clean release of every active injected pointer on cancellation, error, or shutdown.
  */
 class DirectTouchInjector(
     private val sink: DirectMotionEventSink,
@@ -162,7 +195,8 @@ class DirectTouchInjector(
     private val sleepMs: (Long) -> Unit = { ms -> if (ms > 0L) Thread.sleep(ms) },
     private val frameStepMs: Long = DEFAULT_FRAME_STEP_MS
 ) {
-    private val lock = Any()
+    private val batchLock = ReentrantLock(true)
+    private val pointerLock = Any()
     private val cancelRequested = AtomicBoolean(false)
     private val activePointers = LinkedHashMap<Int, DirectPointerPoint>()
     private var currentDownTimeMs: Long = 0L
@@ -170,22 +204,33 @@ class DirectTouchInjector(
     val isAvailable: Boolean
         get() = sink.isAvailable
 
+    val diagnosticNote: String
+        get() = sink.diagnosticNote
+
     val activePointerCount: Int
-        get() = synchronized(lock) { activePointers.size }
+        get() = synchronized(pointerLock) { activePointers.size }
 
     fun injectBatch(strokes: List<DirectInjectStroke>): DirectInjectResult {
         if (!sink.isAvailable) {
-            return DirectInjectResult.Failed("Direct InputManager backend unavailable.")
+            return DirectInjectResult.Failed(
+                reason = "Direct InputManager backend unavailable (${sink.diagnosticNote}).",
+                dispatchedAnyPointer = false
+            )
         }
         if (strokes.isEmpty()) {
             return DirectInjectResult.Completed
         }
 
-        cancelRequested.set(false)
-        val sortedStrokes = strokes.sortedBy { it.relativeStartTimeMs }
-        val totalSpanMs = sortedStrokes.maxOf { it.relativeStartTimeMs + it.durationMs.coerceAtLeast(1L) }
+        return batchLock.withLock {
+            injectBatchSerialized(strokes)
+        }
+    }
 
-        // Build deterministic event timeline timestamps (start/end of every stroke + move ticks)
+    private fun injectBatchSerialized(strokes: List<DirectInjectStroke>): DirectInjectResult {
+        cancelRequested.set(false)
+        var dispatchedAnyPointer = false
+
+        val sortedStrokes = strokes.sortedBy { it.relativeStartTimeMs }
         val timelineOffsets = sortedSetOf<Long>()
         for (s in sortedStrokes) {
             val start = s.relativeStartTimeMs.coerceAtLeast(0L)
@@ -211,7 +256,7 @@ class DirectTouchInjector(
             for (offsetMs in timelineOffsets) {
                 if (cancelRequested.get()) {
                     releaseAllActivePointersLocked(cancel = true)
-                    return DirectInjectResult.Cancelled
+                    return DirectInjectResult.Cancelled(dispatchedAnyPointer = dispatchedAnyPointer)
                 }
 
                 val targetClock = batchStartClock + offsetMs
@@ -219,7 +264,7 @@ class DirectTouchInjector(
                 if (waitMs > 0L) {
                     if (!sleepInterruptibly(waitMs)) {
                         releaseAllActivePointersLocked(cancel = true)
-                        return DirectInjectResult.Cancelled
+                        return DirectInjectResult.Cancelled(dispatchedAnyPointer = dispatchedAnyPointer)
                     }
                 }
 
@@ -232,15 +277,25 @@ class DirectTouchInjector(
                         val pt = interpolatePoint(stroke.points, 0L, stroke.durationMs)
                         val ok = emitPointerDown(stroke.fingerId, pt.first, pt.second, now)
                         if (!ok) {
-                            releaseAllActivePointersLocked(cancel = true)
-                            return DirectInjectResult.Failed("InputManager rejected ACTION_DOWN (check INJECT_EVENTS permission or OEM security toggle).")
+                            // Remove the failed pointer before releasing previously active pointers
+                            synchronized(pointerLock) {
+                                activePointers.remove(stroke.fingerId)
+                            }
+                            if (dispatchedAnyPointer) {
+                                releaseAllActivePointersLocked(cancel = true)
+                            }
+                            return DirectInjectResult.Failed(
+                                reason = "InputManager rejected ACTION_DOWN (check INJECT_EVENTS permission or OEM security toggle).",
+                                dispatchedAnyPointer = dispatchedAnyPointer
+                            )
                         }
+                        dispatchedAnyPointer = true
                     }
                 }
 
                 // 2. Handle pointer MOVE updates for all currently active strokes
                 var anyMoved = false
-                synchronized(lock) {
+                synchronized(pointerLock) {
                     for ((idx, stroke) in sortedStrokes.withIndex()) {
                         if (idx in startedIndices && idx !in finishedIndices) {
                             val relT = (offsetMs - stroke.relativeStartTimeMs).coerceIn(0L, stroke.durationMs)
@@ -257,7 +312,10 @@ class DirectTouchInjector(
                     val ok = emitMove(now)
                     if (!ok) {
                         releaseAllActivePointersLocked(cancel = true)
-                        return DirectInjectResult.Failed("InputManager rejected ACTION_MOVE.")
+                        return DirectInjectResult.Failed(
+                            reason = "InputManager rejected ACTION_MOVE.",
+                            dispatchedAnyPointer = dispatchedAnyPointer
+                        )
                     }
                 }
 
@@ -270,7 +328,10 @@ class DirectTouchInjector(
                         val ok = emitPointerUp(stroke.fingerId, lastPt.x, lastPt.y, now)
                         if (!ok) {
                             releaseAllActivePointersLocked(cancel = true)
-                            return DirectInjectResult.Failed("InputManager rejected ACTION_UP.")
+                            return DirectInjectResult.Failed(
+                                reason = "InputManager rejected ACTION_UP.",
+                                dispatchedAnyPointer = dispatchedAnyPointer
+                            )
                         }
                     }
                 }
@@ -280,13 +341,20 @@ class DirectTouchInjector(
             if (activePointerCount > 0) {
                 releaseAllActivePointersLocked(cancel = false)
             }
-            return if (cancelRequested.get()) DirectInjectResult.Cancelled else DirectInjectResult.Completed
-        } catch (e: InterruptedException) {
+            return if (cancelRequested.get()) {
+                DirectInjectResult.Cancelled(dispatchedAnyPointer = dispatchedAnyPointer)
+            } else {
+                DirectInjectResult.Completed
+            }
+        } catch (_: InterruptedException) {
             releaseAllActivePointersLocked(cancel = true)
-            return DirectInjectResult.Cancelled
+            return DirectInjectResult.Cancelled(dispatchedAnyPointer = dispatchedAnyPointer)
         } catch (e: Throwable) {
             releaseAllActivePointersLocked(cancel = true)
-            return DirectInjectResult.Failed(e.message ?: "Direct touch injection threw exception.")
+            return DirectInjectResult.Failed(
+                reason = e.message ?: "Direct touch injection threw exception.",
+                dispatchedAnyPointer = dispatchedAnyPointer
+            )
         }
     }
 
@@ -315,7 +383,7 @@ class DirectTouchInjector(
         val action: Int
         val actionIdx: Int
         val downTime: Long
-        synchronized(lock) {
+        synchronized(pointerLock) {
             val isFirst = activePointers.isEmpty()
             if (isFirst) {
                 currentDownTimeMs = eventTimeMs
@@ -332,7 +400,7 @@ class DirectTouchInjector(
     private fun emitMove(eventTimeMs: Long): Boolean {
         val snapshot: List<DirectPointerPoint>
         val downTime: Long
-        synchronized(lock) {
+        synchronized(pointerLock) {
             if (activePointers.isEmpty()) return true
             snapshot = activePointers.values.toList()
             downTime = currentDownTimeMs
@@ -345,7 +413,7 @@ class DirectTouchInjector(
         val action: Int
         val actionIdx: Int
         val downTime: Long
-        synchronized(lock) {
+        synchronized(pointerLock) {
             if (!activePointers.containsKey(pointerId)) return true
             activePointers[pointerId] = DirectPointerPoint(pointerId, x, y)
             snapshot = activePointers.values.toList()
@@ -358,9 +426,9 @@ class DirectTouchInjector(
     }
 
     private fun releaseAllActivePointersLocked(cancel: Boolean) {
-        val now = clockMs()
-        synchronized(lock) {
+        synchronized(pointerLock) {
             if (activePointers.isEmpty()) return
+            val now = clockMs()
             val snapshot = activePointers.values.toList()
             val downTime = if (currentDownTimeMs > 0L) currentDownTimeMs else now
             if (cancel) {
@@ -398,7 +466,6 @@ class DirectTouchInjector(
                 val p = points.last()
                 return p.x to p.y
             }
-            // Linear interpolation between surrounding recorded points
             val lastRel = points.last().relativeTimeMs
             val useRecordedTimes = lastRel > 0L
             for (i in 1 until points.size) {

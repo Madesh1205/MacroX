@@ -30,7 +30,8 @@ sealed class GestureDispatchOutcome {
     data object Cancelled : GestureDispatchOutcome()
     data class Failed(
         val reason: String,
-        val rejectedBySystem: Boolean = false
+        val rejectedBySystem: Boolean = false,
+        val partiallyDispatched: Boolean = false
     ) : GestureDispatchOutcome()
 }
 

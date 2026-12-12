@@ -4,12 +4,14 @@ import android.util.Log
 import com.example.accessibility.GestureDispatchOutcome
 import com.example.direct.protocol.DirectIpcCommand
 import com.example.direct.protocol.DirectIpcProtocol
+import com.example.direct.protocol.DirectIpcResponse
 import com.example.playback.DispatchBatch
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,8 +32,9 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Authenticated loopback-IPC client implementing [DirectEngine].
  * Communicates strictly with `127.0.0.1` using the session's 256-bit token,
- * tracks helper heartbeats & kernel boot-id to detect disconnects or reboots,
- * and ensures all capture/playback handles close cleanly on failure.
+ * uses strict structured JSON response parsing (M3), detects unexpected capture EOF (H2),
+ * supports live UPDATE_DISPLAY synchronization (H1), and distinguishes pre-DOWN vs post-DOWN
+ * injection failures so callers never duplicate gestures on fallback (H6).
  */
 class DirectEngineClient(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -67,6 +70,13 @@ class DirectEngineClient(
         onUnexpectedDisconnectListener = listener
     }
 
+    fun close() {
+        heartbeatJob?.cancel()
+        captureReaderJob?.cancel()
+        captureSocketRef.getAndSet(null)?.let { runCatching { it.close() } }
+        scope.cancel()
+    }
+
     override suspend fun connect(
         port: Int,
         token: String,
@@ -92,14 +102,15 @@ class DirectEngineClient(
             )
         }
 
-        val response = sendOneShotRequest(
+        val outcome = sendOneShotRequest(
             port = port,
             payload = DirectIpcProtocol.encodeSimpleRequest(DirectIpcCommand.PING, token),
             timeoutMs = 3_000
         )
+        val parsed = DirectIpcProtocol.parseResponse(outcome.responseLine)
 
-        if (response == null || !response.contains("\"status\":\"OK\"")) {
-            val errReason = response?.let { DirectIpcProtocol.extractString(it, "reason") }
+        if (parsed == null || !parsed.isOk) {
+            val errReason = parsed?.reason
                 ?: "Direct Helper did not respond on 127.0.0.1:$port."
             _status.value = DirectEngineStatus(
                 state = DirectConnectionState.INACTIVE,
@@ -111,7 +122,7 @@ class DirectEngineClient(
             return@withContext DirectConnectResult.Failed(errReason)
         }
 
-        val caps = parseCapabilitiesFromResponse(response)
+        val caps = parseCapabilitiesFromResponse(parsed)
         val deviceBootId = bootIdProvider()
         if (deviceBootId.isNotEmpty() && caps.bootId.isNotEmpty() && deviceBootId != caps.bootId) {
             val errReason = "Stale session detected from a previous device boot. Please reactivate."
@@ -193,17 +204,18 @@ class DirectEngineClient(
             return@withContext _status.value
         }
 
-        val resp = sendOneShotRequest(
+        val outcome = sendOneShotRequest(
             port = port,
             payload = DirectIpcProtocol.encodeSimpleRequest(DirectIpcCommand.GET_STATUS, token),
             timeoutMs = 2_500
         )
-        if (resp == null || !resp.contains("\"status\":\"OK\"")) {
+        val parsed = DirectIpcProtocol.parseResponse(outcome.responseLine)
+        if (parsed == null || !parsed.isOk) {
             handleUnexpectedDisconnect("Direct Helper heartbeat lost — reverted to standard fallback.")
             return@withContext _status.value
         }
 
-        val caps = parseCapabilitiesFromResponse(resp)
+        val caps = parseCapabilitiesFromResponse(parsed)
         val deviceBootId = bootIdProvider()
         if (lastKnownBootId.isNotEmpty() && caps.bootId.isNotEmpty() && lastKnownBootId != caps.bootId) {
             handleUnexpectedDisconnect("Device reboot detected — Direct Mode requires reactivation.")
@@ -220,7 +232,7 @@ class DirectEngineClient(
             lastHeartbeatMs = System.currentTimeMillis(),
             lastError = null,
             statusSummary = buildActiveSummary(activeChannel, caps),
-            isCapturing = DirectIpcProtocol.extractBoolean(resp, "capturing") ?: _status.value.isCapturing
+            isCapturing = parsed.booleanField("capturing") ?: _status.value.isCapturing
         )
         _status.value = updated
         updated
@@ -258,11 +270,11 @@ class DirectEngineClient(
             writer.newLine()
             writer.flush()
 
-            val ack = reader.readLine()
-            if (ack == null || !ack.contains("\"status\":\"OK\"")) {
+            val ackLine = reader.readLine()
+            val ack = DirectIpcProtocol.parseResponse(ackLine)
+            if (ack == null || !ack.isOk) {
                 runCatching { socket.close() }
-                val reason = ack?.let { DirectIpcProtocol.extractString(it, "reason") }
-                    ?: "Direct Helper rejected START_CAPTURE."
+                val reason = ack?.reason ?: "Direct Helper rejected START_CAPTURE."
                 return@withContext Result.failure(IllegalStateException(reason))
             }
 
@@ -271,21 +283,34 @@ class DirectEngineClient(
             _status.update { it.copy(isCapturing = true) }
 
             captureReaderJob = scope.launch {
+                var streamEndedCleanlyByError = false
                 try {
                     while (isActive && !socket.isClosed) {
-                        val line = reader.readLine() ?: break
+                        val line = reader.readLine()
+                        if (line == null) {
+                            // H2 FIX: Unexpected EOF while socket is still registered as active capture
+                            if (captureSocketRef.get() === socket) {
+                                val reason = "Direct passive capture stream closed unexpectedly."
+                                onDisconnected(reason)
+                                handleUnexpectedDisconnect(reason)
+                            }
+                            break
+                        }
                         val frame = DirectIpcProtocol.decodeTouchFrameEvent(line)
                         if (frame != null) {
                             onFrame(frame)
-                        } else if (line.contains("\"status\":\"ERROR\"")) {
-                            val err = DirectIpcProtocol.extractString(line, "reason")
-                                ?: "Passive capture stream error."
-                            onDisconnected(err)
-                            break
+                        } else {
+                            val resp = DirectIpcProtocol.parseResponse(line)
+                            if (resp != null && resp.isError) {
+                                streamEndedCleanlyByError = true
+                                val err = resp.reason ?: "Passive capture stream error."
+                                onDisconnected(err)
+                                break
+                            }
                         }
                     }
                 } catch (_: Throwable) {
-                    if (captureSocketRef.get() === socket) {
+                    if (!streamEndedCleanlyByError && captureSocketRef.get() === socket) {
                         onDisconnected("Direct passive capture connection lost.")
                         handleUnexpectedDisconnect("Direct Helper disconnected during recording.")
                     }
@@ -304,6 +329,33 @@ class DirectEngineClient(
         }
     }
 
+    override suspend fun updateDisplay(
+        displayWidth: Int,
+        displayHeight: Int,
+        displayRotation: Int
+    ): Result<Unit> = withContext(ioDispatcher) {
+        val token = activeToken
+        if (token == null || !_status.value.isActive) {
+            return@withContext Result.failure(IllegalStateException("Direct Helper is not active."))
+        }
+        val outcome = sendOneShotRequest(
+            port = activePort,
+            payload = DirectIpcProtocol.encodeUpdateDisplayRequest(
+                token = token,
+                displayWidth = displayWidth,
+                displayHeight = displayHeight,
+                displayRotation = displayRotation
+            ),
+            timeoutMs = 1_500
+        )
+        val parsed = DirectIpcProtocol.parseResponse(outcome.responseLine)
+        if (parsed != null && parsed.isOk) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException(parsed?.reason ?: "Failed to sync display geometry to Direct Helper."))
+        }
+    }
+
     override suspend fun stopCapture(): Result<Unit> = withContext(ioDispatcher) {
         stopCaptureInternal(notifyHelper = true)
         Result.success(Unit)
@@ -315,7 +367,10 @@ class DirectEngineClient(
     ): GestureDispatchOutcome = withContext(ioDispatcher) {
         val token = activeToken
         if (token == null || !_status.value.isActive) {
-            return@withContext GestureDispatchOutcome.Failed("Direct Helper is not active.")
+            return@withContext GestureDispatchOutcome.Failed(
+                reason = "Direct Helper is not active.",
+                partiallyDispatched = false
+            )
         }
 
         _status.update { it.copy(isInjecting = true) }
@@ -326,29 +381,59 @@ class DirectEngineClient(
                 gestureId = gestureId
             )
             val timeoutMs = (batch.batchDurationMs + 4_000L).coerceIn(4_000L, 65_000L).toInt()
-            val resp = sendOneShotRequest(
+            val outcome = sendOneShotRequest(
                 port = activePort,
                 payload = payload,
                 timeoutMs = timeoutMs
             )
-            if (resp == null) {
+            if (outcome.responseLine == null) {
+                // H6: If payload was already transmitted over loopback before the socket dropped,
+                // the helper may have already dispatched ACTION_DOWN -> mark partiallyDispatched=true
+                // so PlaybackRouter NEVER replays the same gesture twice through Accessibility.
                 handleUnexpectedDisconnect("Direct Helper connection lost during playback.")
-                return@withContext GestureDispatchOutcome.Failed("Direct Helper disconnected during playback.")
+                return@withContext GestureDispatchOutcome.Failed(
+                    reason = "Direct Helper disconnected during playback.",
+                    partiallyDispatched = outcome.requestSent
+                )
             }
-            if (resp.contains("\"status\":\"OK\"")) {
+            val parsed = DirectIpcProtocol.parseResponse(outcome.responseLine)
+            if (parsed == null) {
+                return@withContext GestureDispatchOutcome.Failed(
+                    reason = "Malformed response from Direct Helper.",
+                    partiallyDispatched = true
+                )
+            }
+            if (parsed.isOk) {
                 GestureDispatchOutcome.Completed
             } else {
-                val code = DirectIpcProtocol.extractString(resp, "code").orEmpty()
-                val reason = DirectIpcProtocol.extractString(resp, "reason") ?: "Direct injection failed."
-                if (code == "CANCELLED") {
-                    GestureDispatchOutcome.Cancelled
-                } else {
-                    GestureDispatchOutcome.Failed(reason, rejectedBySystem = code == "INJECT_FAILED")
+                val code = parsed.code.orEmpty()
+                val reason = parsed.reason ?: "Direct injection failed."
+                when (code) {
+                    "CANCELLED" -> GestureDispatchOutcome.Cancelled
+                    "INJECT_FAILED_AFTER_DOWN" -> GestureDispatchOutcome.Failed(
+                        reason = reason,
+                        rejectedBySystem = true,
+                        partiallyDispatched = true
+                    )
+                    "INJECT_FAILED_BEFORE_DOWN",
+                    "INJECT_FAILED" -> GestureDispatchOutcome.Failed(
+                        reason = reason,
+                        rejectedBySystem = true,
+                        partiallyDispatched = false
+                    )
+                    else -> GestureDispatchOutcome.Failed(
+                        reason = reason,
+                        rejectedBySystem = false,
+                        partiallyDispatched = false
+                    )
                 }
             }
         } catch (e: Throwable) {
             handleUnexpectedDisconnect("Direct injection error: ${e.message}")
-            GestureDispatchOutcome.Failed(e.message ?: "Direct injection failed.")
+            GestureDispatchOutcome.Failed(
+                reason = e.message ?: "Direct injection failed.",
+                partiallyDispatched = true
+            )
         } finally {
             _status.update { it.copy(isInjecting = false) }
         }
@@ -356,13 +441,14 @@ class DirectEngineClient(
 
     override suspend fun cancelPlayback(): Result<Unit> = withContext(ioDispatcher) {
         val token = activeToken ?: return@withContext Result.success(Unit)
-        val resp = sendOneShotRequest(
+        val outcome = sendOneShotRequest(
             port = activePort,
             payload = DirectIpcProtocol.encodeSimpleRequest(DirectIpcCommand.CANCEL_INJECTION, token),
             timeoutMs = 1_500
         )
         _status.update { it.copy(isInjecting = false) }
-        if (resp != null && resp.contains("\"status\":\"OK\"")) {
+        val parsed = DirectIpcProtocol.parseResponse(outcome.responseLine)
+        if (parsed != null && parsed.isOk) {
             Result.success(Unit)
         } else {
             Result.failure(IllegalStateException("Cancel playback not acknowledged by Direct Helper."))
@@ -427,7 +513,13 @@ class DirectEngineClient(
         }
     }
 
-    private fun sendOneShotRequest(port: Int, payload: String, timeoutMs: Int): String? {
+    private data class OneShotResult(
+        val requestSent: Boolean,
+        val responseLine: String?
+    )
+
+    private fun sendOneShotRequest(port: Int, payload: String, timeoutMs: Int): OneShotResult {
+        var requestSent = false
         return try {
             Socket().use { socket ->
                 socket.tcpNoDelay = true
@@ -438,26 +530,30 @@ class DirectEngineClient(
                 writer.write(payload)
                 writer.newLine()
                 writer.flush()
-                reader.readLine()
+                requestSent = true
+                OneShotResult(requestSent = true, responseLine = reader.readLine())
             }
         } catch (_: Throwable) {
-            null
+            OneShotResult(requestSent = requestSent, responseLine = null)
         }
     }
 
-    private fun parseCapabilitiesFromResponse(json: String): DirectCapabilities {
+    private fun parseCapabilitiesFromResponse(resp: DirectIpcResponse): DirectCapabilities {
         return DirectCapabilities(
-            canCaptureRawTouch = DirectIpcProtocol.extractBoolean(json, "canCapture") ?: false,
-            canInjectDirectTouch = DirectIpcProtocol.extractBoolean(json, "canInject") ?: false,
-            touchDevicePath = DirectIpcProtocol.extractString(json, "touchDevice")?.ifBlank { null },
-            axisMinX = DirectIpcProtocol.extractInt(json, "minX") ?: 0,
-            axisMaxX = DirectIpcProtocol.extractInt(json, "maxX") ?: 0,
-            axisMinY = DirectIpcProtocol.extractInt(json, "minY") ?: 0,
-            axisMaxY = DirectIpcProtocol.extractInt(json, "maxY") ?: 0,
-            helperUid = DirectIpcProtocol.extractInt(json, "uid") ?: -1,
-            helperPid = DirectIpcProtocol.extractInt(json, "pid") ?: -1,
-            bootId = DirectIpcProtocol.extractString(json, "bootId").orEmpty(),
-            protocolVersion = DirectIpcProtocol.extractInt(json, "protocolVersion") ?: 1
+            canCaptureRawTouch = resp.booleanField("canCapture") ?: false,
+            canInjectDirectTouch = resp.booleanField("canInject") ?: false,
+            touchDevicePath = resp.stringField("touchDevice")?.ifBlank { null },
+            axisMinX = resp.intField("minX") ?: 0,
+            axisMaxX = resp.intField("maxX") ?: 0,
+            axisMinY = resp.intField("minY") ?: 0,
+            axisMaxY = resp.intField("maxY") ?: 0,
+            helperUid = resp.intField("uid") ?: -1,
+            helperPid = resp.intField("pid") ?: -1,
+            bootId = resp.stringField("bootId").orEmpty(),
+            protocolVersion = resp.intField("protocolVersion") ?: 1,
+            macroxRegistered = resp.booleanField("macroxRegistered") ?: true,
+            captureDiagnostic = resp.stringField("captureDiag").orEmpty(),
+            injectDiagnostic = resp.stringField("injectDiag").orEmpty()
         )
     }
 

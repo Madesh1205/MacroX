@@ -52,6 +52,14 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!--
+            Google Play Foreground Service (specialUse) Policy Documentation (L4):
+            MacroX requires a user-visible persistent floating overlay dock to trigger and record
+            user-authored touch macros over full-screen games. The service starts strictly on
+            explicit user action, displays an ongoing notification with a Stop control, and stops
+            immediately when the user closes the overlay. Declare this subtype in Play Console's
+            Foreground Service permissions declaration form before Play Store submission.
+        -->
         <service
             android:name=".overlay.FloatingOverlayService"
             android:exported="false"
@@ -69,12 +77,20 @@
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
+        <!--
+            Security Boundary (M4): Exported intentionally so MacroX's own ADB shell (UID 2000)
+            Direct Helper can deliver its loopback session token via kernel Binder without CLI
+            or file exposure. DirectBinderProvider.call() strictly validates Binder.getCallingUid()
+            (allowing ONLY UID 2000 shell, UID 0 root, or MacroX's own UID) and throws
+            SecurityException for all other callers; all CRUD methods return null/0.
+        -->
         <provider
             android:name=".direct.DirectBinderProvider"
             android:authorities="${applicationId}.direct.provider"
             android:enabled="true"
             android:exported="true"
-            android:multiprocess="false" />
+            android:multiprocess="false"
+            tools:ignore="ExportedContentProvider" />
 
     </application>
 

@@ -69,6 +69,15 @@ class ShizukuActivationManager(
         refreshStatus()
     }
 
+    fun close() {
+        runCatching {
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(permissionListener)
+        }
+        unbindUserService(destroy = false)
+    }
+
     fun refreshStatus(): ShizukuStatusSnapshot {
         val installed = isShizukuAppInstalled()
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)

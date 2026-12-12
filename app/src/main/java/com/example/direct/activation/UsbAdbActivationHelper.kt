@@ -22,10 +22,13 @@ object UsbAdbActivationHelper {
      * generates a fresh 256-bit CSPRNG token inside the helper, and registers automatically
      * with MacroX via DirectBinderProvider (zero CLI token exposure).
      */
-    fun buildManualAdbLaunchCommand(port: Int = DirectEngineStatus.DEFAULT_IPC_PORT): String {
+    fun buildManualAdbLaunchCommand(
+        port: Int = DirectEngineStatus.DEFAULT_IPC_PORT,
+        channel: String = "USB_ADB"
+    ): String {
         return "adb shell \"APK=\\\$(pm path $APP_PACKAGE | grep base.apk | head -n 1 | cut -d: -f2); " +
-            "nohup env CLASSPATH=\\\"\\\$APK\\\" app_process /system/bin $HELPER_ENTRY_CLASS " +
-            "--daemon --bind 127.0.0.1 --port $port --nice-name $HELPER_PROCESS_TAG " +
+            "nohup env CLASSPATH=\\\"\\\$APK\\\" app_process /system/bin --nice-name=$HELPER_PROCESS_TAG $HELPER_ENTRY_CLASS " +
+            "--daemon --bind 127.0.0.1 --port $port --channel $channel " +
             "</dev/null >/dev/null 2>&1 &\""
     }
 

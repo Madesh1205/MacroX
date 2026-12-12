@@ -30,7 +30,10 @@ data class DirectCapabilities(
     val helperUid: Int = -1,
     val helperPid: Int = -1,
     val bootId: String = "",
-    val protocolVersion: Int = 1
+    val protocolVersion: Int = 1,
+    val macroxRegistered: Boolean = false,
+    val captureDiagnostic: String = "",
+    val injectDiagnostic: String = ""
 ) {
     val isPrivilegedShellOrRoot: Boolean
         get() = helperUid == 2000 || helperUid == 0
@@ -99,6 +102,12 @@ interface DirectEngine {
         onFrame: (DirectTouchEventFrame) -> Unit,
         onDisconnected: (String) -> Unit = {}
     ): Result<Unit>
+
+    suspend fun updateDisplay(
+        displayWidth: Int,
+        displayHeight: Int,
+        displayRotation: Int
+    ): Result<Unit> = Result.success(Unit)
 
     suspend fun stopCapture(): Result<Unit>
 

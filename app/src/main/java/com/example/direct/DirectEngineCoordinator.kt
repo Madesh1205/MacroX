@@ -79,4 +79,10 @@ class DirectEngineCoordinator(
             shizukuManager.unbindUserService(destroy = true)
         }
     }
+
+    fun close() {
+        wirelessDiscovery.stopDiscovery()
+        shizukuManager.close()
+        directEngine.close()
+    }
 }

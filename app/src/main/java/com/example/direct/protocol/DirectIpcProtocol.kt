@@ -15,6 +15,7 @@ enum class DirectIpcCommand {
     PING,
     GET_STATUS,
     START_CAPTURE,
+    UPDATE_DISPLAY,
     STOP_CAPTURE,
     INJECT_GESTURE,
     CANCEL_INJECTION,
@@ -55,14 +56,194 @@ data class DirectIpcRequest(
     val injectPayload: DirectInjectPayload? = null
 )
 
+data class DirectIpcResponse(
+    val status: String,
+    val message: String? = null,
+    val code: String? = null,
+    val reason: String? = null,
+    val fields: Map<String, Any?> = emptyMap()
+) {
+    val isOk: Boolean get() = status == "OK"
+    val isError: Boolean get() = status == "ERROR"
+
+    fun stringField(key: String): String? = fields[key] as? String
+    fun intField(key: String): Int? = (fields[key] as? Number)?.toInt()
+    fun longField(key: String): Long? = (fields[key] as? Number)?.toLong()
+    fun booleanField(key: String): Boolean? = fields[key] as? Boolean
+}
+
 sealed class DirectParseResult {
     data class Valid(val request: DirectIpcRequest) : DirectParseResult()
     data class Rejected(val code: String, val reason: String) : DirectParseResult()
 }
 
 /**
- * Lightweight, zero-reflection JSON-line protocol codec and validator shared by
- * DirectHelperMain (running via app_process) and DirectEngineClient (running inside MacroX).
+ * Spec-compliant, zero-dependency recursive-descent JSON parser.
+ * Works identically on pure JVM tests and inside Android `app_process` without
+ * relying on Android framework `org.json` stubs or fragile substring matching.
+ */
+internal class StrictJsonParser(private val src: String) {
+    private var pos = 0
+
+    fun parseObject(): Map<String, Any?>? {
+        skipWs()
+        if (pos >= src.length || src[pos] != '{') return null
+        val obj = readObject() ?: return null
+        skipWs()
+        return if (pos == src.length) obj else null
+    }
+
+    private fun readValue(): Any? {
+        skipWs()
+        if (pos >= src.length) return INVALID
+        return when (src[pos]) {
+            '{' -> readObject() ?: INVALID
+            '[' -> readArray() ?: INVALID
+            '"' -> readString() ?: INVALID
+            't' -> if (src.startsWith("true", pos)) { pos += 4; true } else INVALID
+            'f' -> if (src.startsWith("false", pos)) { pos += 5; false } else INVALID
+            'n' -> if (src.startsWith("null", pos)) { pos += 4; null } else INVALID
+            '-', in '0'..'9' -> readNumber() ?: INVALID
+            else -> INVALID
+        }
+    }
+
+    private fun readObject(): Map<String, Any?>? {
+        if (pos >= src.length || src[pos] != '{') return null
+        pos++ // '{'
+        skipWs()
+        val map = LinkedHashMap<String, Any?>()
+        if (pos < src.length && src[pos] == '}') {
+            pos++
+            return map
+        }
+        while (pos < src.length) {
+            skipWs()
+            if (pos >= src.length || src[pos] != '"') return null
+            val key = readString() ?: return null
+            skipWs()
+            if (pos >= src.length || src[pos] != ':') return null
+            pos++ // ':'
+            val value = readValue()
+            if (value === INVALID) return null
+            map[key] = value
+            skipWs()
+            if (pos >= src.length) return null
+            when (src[pos]) {
+                ',' -> pos++
+                '}' -> {
+                    pos++
+                    return map
+                }
+                else -> return null
+            }
+        }
+        return null
+    }
+
+    private fun readArray(): List<Any?>? {
+        if (pos >= src.length || src[pos] != '[') return null
+        pos++ // '['
+        skipWs()
+        val list = ArrayList<Any?>()
+        if (pos < src.length && src[pos] == ']') {
+            pos++
+            return list
+        }
+        while (pos < src.length) {
+            val value = readValue()
+            if (value === INVALID) return null
+            list.add(value)
+            skipWs()
+            if (pos >= src.length) return null
+            when (src[pos]) {
+                ',' -> pos++
+                ']' -> {
+                    pos++
+                    return list
+                }
+                else -> return null
+            }
+        }
+        return null
+    }
+
+    private fun readString(): String? {
+        if (pos >= src.length || src[pos] != '"') return null
+        pos++ // '"'
+        val sb = StringBuilder()
+        while (pos < src.length) {
+            val c = src[pos++]
+            when {
+                c == '"' -> return sb.toString()
+                c == '\\' -> {
+                    if (pos >= src.length) return null
+                    when (val esc = src[pos++]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (pos + 4 > src.length) return null
+                            val hex = src.substring(pos, pos + 4)
+                            val code = hex.toIntOrNull(16) ?: return null
+                            sb.append(code.toChar())
+                            pos += 4
+                        }
+                        else -> return null
+                    }
+                }
+                c.code < 0x20 -> return null
+                else -> sb.append(c)
+            }
+        }
+        return null
+    }
+
+    private fun readNumber(): Number? {
+        val start = pos
+        if (pos < src.length && src[pos] == '-') pos++
+        if (pos >= src.length || src[pos] !in '0'..'9') return null
+        while (pos < src.length && src[pos] in '0'..'9') pos++
+        var isFloat = false
+        if (pos < src.length && src[pos] == '.') {
+            isFloat = true
+            pos++
+            if (pos >= src.length || src[pos] !in '0'..'9') return null
+            while (pos < src.length && src[pos] in '0'..'9') pos++
+        }
+        if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
+            isFloat = true
+            pos++
+            if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+            if (pos >= src.length || src[pos] !in '0'..'9') return null
+            while (pos < src.length && src[pos] in '0'..'9') pos++
+        }
+        val token = src.substring(start, pos)
+        return if (isFloat) {
+            token.toDoubleOrNull()?.takeIf { it.isFinite() }
+        } else {
+            token.toLongOrNull() ?: token.toDoubleOrNull()?.takeIf { it.isFinite() }
+        }
+    }
+
+    private fun skipWs() {
+        while (pos < src.length && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) {
+            pos++
+        }
+    }
+
+    private companion object {
+        val INVALID = Any()
+    }
+}
+
+/**
+ * Lightweight, structured JSON-line protocol codec and validator shared by
+ * DirectHelperMain (running via app_process), ShizukuDirectUserService,
+ * and DirectEngineClient (running inside MacroX).
  */
 object DirectIpcProtocol {
     const val PROTOCOL_VERSION = 1
@@ -121,6 +302,18 @@ object DirectIpcProtocol {
         return """{"cmd":"START_CAPTURE","token":"${escapeJson(token)}","w":$w,"h":$h,"rot":$rot}"""
     }
 
+    fun encodeUpdateDisplayRequest(
+        token: String,
+        displayWidth: Int,
+        displayHeight: Int,
+        displayRotation: Int
+    ): String {
+        val w = displayWidth.coerceIn(240, 8192)
+        val h = displayHeight.coerceIn(240, 8192)
+        val rot = displayRotation.coerceIn(0, 3)
+        return """{"cmd":"UPDATE_DISPLAY","token":"${escapeJson(token)}","w":$w,"h":$h,"rot":$rot}"""
+    }
+
     fun encodeInjectRequest(
         token: String,
         batch: DispatchBatch,
@@ -169,33 +362,23 @@ object DirectIpcProtocol {
     }
 
     fun decodeTouchFrameEvent(line: String): DirectTouchEventFrame? {
-        if (!line.contains("\"type\":\"TOUCH_FRAME\"")) return null
-        val action = extractInt(line, "a") ?: return null
-        val index = extractInt(line, "i") ?: return null
-        val time = extractLong(line, "t") ?: return null
-        val ptsStart = line.indexOf("\"pts\":[")
-        if (ptsStart < 0) return null
-        val arrayStart = ptsStart + 7
-        val arrayEnd = line.lastIndexOf("]}")
-        if (arrayEnd <= arrayStart) return null
-        val inner = line.substring(arrayStart, arrayEnd)
-        val pointers = mutableListOf<DirectPointerPoint>()
-        var cursor = 0
-        while (cursor < inner.length) {
-            val open = inner.indexOf('[', cursor)
-            if (open < 0) break
-            val close = inner.indexOf(']', open)
-            if (close < 0) break
-            val parts = inner.substring(open + 1, close).split(',')
-            if (parts.size == 3) {
-                val id = parts[0].trim().toIntOrNull()
-                val x = parts[1].trim().toFloatOrNull()
-                val y = parts[2].trim().toFloatOrNull()
-                if (id != null && x != null && y != null && x.isFinite() && y.isFinite()) {
-                    pointers.add(DirectPointerPoint(id, x, y))
-                }
+        if (line.length > MAX_FRAME_BYTES) return null
+        val obj = StrictJsonParser(line).parseObject() ?: return null
+        if (obj["type"] as? String != "TOUCH_FRAME") return null
+        val action = (obj["a"] as? Number)?.toInt() ?: return null
+        val index = (obj["i"] as? Number)?.toInt() ?: return null
+        val time = (obj["t"] as? Number)?.toLong() ?: return null
+        val ptsRaw = obj["pts"] as? List<*> ?: return null
+        val pointers = ArrayList<DirectPointerPoint>(ptsRaw.size)
+        for (entry in ptsRaw) {
+            val tuple = entry as? List<*> ?: continue
+            if (tuple.size != 3) continue
+            val id = (tuple[0] as? Number)?.toInt() ?: continue
+            val x = (tuple[1] as? Number)?.toFloat() ?: continue
+            val y = (tuple[2] as? Number)?.toFloat() ?: continue
+            if (x.isFinite() && y.isFinite()) {
+                pointers.add(DirectPointerPoint(id, x, y))
             }
-            cursor = close + 1
         }
         if (pointers.isEmpty()) return null
         return DirectTouchEventFrame(
@@ -203,6 +386,19 @@ object DirectIpcProtocol {
             actionIndex = index.coerceIn(0, pointers.lastIndex),
             pointers = pointers,
             eventTimeMs = time
+        )
+    }
+
+    fun parseResponse(rawLine: String?): DirectIpcResponse? {
+        if (rawLine.isNullOrBlank() || rawLine.length > MAX_FRAME_BYTES) return null
+        val obj = StrictJsonParser(rawLine).parseObject() ?: return null
+        val status = obj["status"] as? String ?: return null
+        return DirectIpcResponse(
+            status = status,
+            message = obj["msg"] as? String,
+            code = obj["code"] as? String,
+            reason = obj["reason"] as? String,
+            fields = obj
         )
     }
 
@@ -227,24 +423,24 @@ object DirectIpcProtocol {
         if (rawLine.length > MAX_FRAME_BYTES) {
             return DirectParseResult.Rejected("FRAME_TOO_LARGE", "IPC frame exceeds 64 KB safety bound.")
         }
-        val trimmed = rawLine.trim()
-        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
-            return DirectParseResult.Rejected("MALFORMED_JSON", "Request must be a JSON object.")
-        }
-        val cmdName = extractString(trimmed, "cmd")
+        val obj = StrictJsonParser(rawLine).parseObject()
+            ?: return DirectParseResult.Rejected("MALFORMED_JSON", "Request must be a valid JSON object.")
+
+        val cmdName = obj["cmd"] as? String
         val cmd = DirectIpcCommand.parseOrNull(cmdName)
             ?: return DirectParseResult.Rejected(
                 "DISALLOWED_COMMAND",
                 "Command '${cmdName ?: ""}' is not in the Direct Helper allowlist."
             )
-        val token = extractString(trimmed, "token")
+        val token = obj["token"] as? String
             ?: return DirectParseResult.Rejected("MISSING_TOKEN", "Session token is required.")
 
         return when (cmd) {
-            DirectIpcCommand.START_CAPTURE -> {
-                val w = (extractInt(trimmed, "w") ?: 1080).coerceIn(240, 8192)
-                val h = (extractInt(trimmed, "h") ?: 2400).coerceIn(240, 8192)
-                val rot = (extractInt(trimmed, "rot") ?: 0).coerceIn(0, 3)
+            DirectIpcCommand.START_CAPTURE,
+            DirectIpcCommand.UPDATE_DISPLAY -> {
+                val w = ((obj["w"] as? Number)?.toInt() ?: 1080).coerceIn(240, 8192)
+                val h = ((obj["h"] as? Number)?.toInt() ?: 2400).coerceIn(240, 8192)
+                val rot = ((obj["rot"] as? Number)?.toInt() ?: 0).coerceIn(0, 3)
                 DirectParseResult.Valid(
                     DirectIpcRequest(
                         command = cmd,
@@ -256,8 +452,8 @@ object DirectIpcProtocol {
                 )
             }
             DirectIpcCommand.INJECT_GESTURE -> {
-                val gid = extractString(trimmed, "gid") ?: ""
-                val strokes = parseStrokes(trimmed)
+                val gid = (obj["gid"] as? String).orEmpty()
+                val strokes = parseStrokes(obj["strokes"])
                     ?: return DirectParseResult.Rejected("INVALID_PAYLOAD", "Malformed or out-of-bounds gesture payload.")
                 if (strokes.isEmpty() || strokes.size > MAX_SIMULTANEOUS_POINTERS) {
                     return DirectParseResult.Rejected(
@@ -288,60 +484,23 @@ object DirectIpcProtocol {
         }
     }
 
-    private fun parseStrokes(json: String): List<DirectInjectStroke>? {
-        val startMarker = "\"strokes\":["
-        val idx = json.indexOf(startMarker)
-        if (idx < 0) return null
-        val contentStart = idx + startMarker.length
-        val contentEnd = json.lastIndexOf(']')
-        if (contentEnd < contentStart) return null
-        val arrayBody = json.substring(contentStart, contentEnd).trim()
-        if (arrayBody.isEmpty()) return emptyList()
-
-        val result = mutableListOf<DirectInjectStroke>()
-        var cursor = 0
-        while (cursor < arrayBody.length) {
-            val objStart = arrayBody.indexOf('{', cursor)
-            if (objStart < 0) break
-            var depth = 0
-            var objEnd = -1
-            for (i in objStart until arrayBody.length) {
-                when (arrayBody[i]) {
-                    '{' -> depth++
-                    '}' -> {
-                        depth--
-                        if (depth == 0) {
-                            objEnd = i
-                            break
-                        }
-                    }
-                }
-            }
-            if (objEnd < 0) return null
-            val obj = arrayBody.substring(objStart, objEnd + 1)
-            val fingerId = extractInt(obj, "f") ?: return null
-            val startMs = extractLong(obj, "s") ?: return null
-            val durMs = extractLong(obj, "d") ?: return null
-            val ptsMarker = "\"p\":["
-            val ptsIdx = obj.indexOf(ptsMarker)
-            if (ptsIdx < 0) return null
-            val ptsEnd = obj.lastIndexOf(']')
-            if (ptsEnd <= ptsIdx + ptsMarker.length) return null
-            val ptsBody = obj.substring(ptsIdx + ptsMarker.length, ptsEnd)
-            val points = mutableListOf<DirectInjectPoint>()
-            var pCursor = 0
-            while (pCursor < ptsBody.length) {
-                val pOpen = ptsBody.indexOf('[', pCursor)
-                if (pOpen < 0) break
-                val pClose = ptsBody.indexOf(']', pOpen)
-                if (pClose < 0) return null
-                val parts = ptsBody.substring(pOpen + 1, pClose).split(',')
-                if (parts.size != 3) return null
-                val x = parts[0].trim().toFloatOrNull() ?: return null
-                val y = parts[1].trim().toFloatOrNull() ?: return null
-                val relT = parts[2].trim().toLongOrNull() ?: return null
+    private fun parseStrokes(raw: Any?): List<DirectInjectStroke>? {
+        val list = raw as? List<*> ?: return null
+        val result = ArrayList<DirectInjectStroke>(list.size)
+        for (entry in list) {
+            val map = entry as? Map<*, *> ?: return null
+            val fingerId = (map["f"] as? Number)?.toInt() ?: return null
+            val startMs = (map["s"] as? Number)?.toLong() ?: return null
+            val durMs = (map["d"] as? Number)?.toLong() ?: return null
+            val ptsRaw = map["p"] as? List<*> ?: return null
+            val points = ArrayList<DirectInjectPoint>(ptsRaw.size)
+            for (ptEntry in ptsRaw) {
+                val tuple = ptEntry as? List<*> ?: return null
+                if (tuple.size != 3) return null
+                val x = (tuple[0] as? Number)?.toFloat() ?: return null
+                val y = (tuple[1] as? Number)?.toFloat() ?: return null
+                val relT = (tuple[2] as? Number)?.toLong() ?: return null
                 points.add(DirectInjectPoint(x = x, y = y, relativeTimeMs = relT.coerceAtLeast(0L)))
-                pCursor = pClose + 1
             }
             result.add(
                 DirectInjectStroke(
@@ -351,65 +510,24 @@ object DirectIpcProtocol {
                     points = points
                 )
             )
-            cursor = objEnd + 1
         }
         return result
     }
 
     fun extractString(json: String, key: String): String? {
-        val pattern = "\"$key\":\""
-        val start = json.indexOf(pattern)
-        if (start < 0) return null
-        val valStart = start + pattern.length
-        val sb = StringBuilder()
-        var i = valStart
-        while (i < json.length) {
-            val c = json[i]
-            if (c == '\\' && i + 1 < json.length) {
-                val next = json[i + 1]
-                when (next) {
-                    '"', '\\', '/' -> sb.append(next)
-                    'n' -> sb.append('\n')
-                    'r' -> sb.append('\r')
-                    't' -> sb.append('\t')
-                    else -> sb.append(next)
-                }
-                i += 2
-            } else if (c == '"') {
-                return sb.toString()
-            } else {
-                sb.append(c)
-                i++
-            }
-        }
-        return null
+        return StrictJsonParser(json).parseObject()?.get(key) as? String
     }
 
-    fun extractInt(json: String, key: String): Int? = extractLong(json, key)?.toInt()
+    fun extractInt(json: String, key: String): Int? {
+        return (StrictJsonParser(json).parseObject()?.get(key) as? Number)?.toInt()
+    }
 
     fun extractLong(json: String, key: String): Long? {
-        val pattern = "\"$key\":"
-        val start = json.indexOf(pattern)
-        if (start < 0) return null
-        var i = start + pattern.length
-        while (i < json.length && json[i] == ' ') i++
-        val numStart = i
-        if (i < json.length && json[i] == '-') i++
-        while (i < json.length && json[i] in '0'..'9') i++
-        if (i == numStart) return null
-        return json.substring(numStart, i).toLongOrNull()
+        return (StrictJsonParser(json).parseObject()?.get(key) as? Number)?.toLong()
     }
 
     fun extractBoolean(json: String, key: String): Boolean? {
-        val pattern = "\"$key\":"
-        val start = json.indexOf(pattern)
-        if (start < 0) return null
-        val tail = json.substring(start + pattern.length).trimStart()
-        return when {
-            tail.startsWith("true") -> true
-            tail.startsWith("false") -> false
-            else -> null
-        }
+        return StrictJsonParser(json).parseObject()?.get(key) as? Boolean
     }
 
     fun escapeJson(raw: String): String {

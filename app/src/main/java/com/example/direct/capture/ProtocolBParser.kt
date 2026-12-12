@@ -121,18 +121,26 @@ object TouchscreenDeviceProber {
 }
 
 /**
- * Pure-Kotlin Linux Multi-Touch Protocol B parser.
+ * Pure-Kotlin Linux Multi-Touch Protocol B parser (H1, H3).
  *
  * Consumes passive `getevent -lt` lines (zero touch interception / no EVIOCGRAB) and emits
  * calibrated Android-equivalent multi-pointer [DirectTouchEventFrame] sequences on each
  * `SYN_REPORT`, preserving finger slot identity, pointer lifecycle ordering, and kernel
  * monotonic millisecond timestamps.
+ *
+ * Edge-case guarantees:
+ * - `SYN_DROPPED` (0003) emits `ACTION_CANCEL` for any active pointers and resets all slot state.
+ * - Same-frame DOWN + UP (ultra-fast tap inside one SYN_REPORT) emits both DOWN and UP frames.
+ * - Same-slot reuse inside one SYN_REPORT (TRACKING_ID = -1 followed by new TRACKING_ID >= 0)
+ *   emits the old finger's UP frame at its previous coordinates before the new finger's DOWN.
+ * - Initial `ACTION_DOWN` waits until both `hasX` and `hasY` have been populated at least once.
+ * - Thread-safe `updateDisplay()` supports live orientation/size changes during recording.
  */
 class ProtocolBParser(
     private val calibration: TouchAxisCalibration,
-    private var displayWidthPx: Int,
-    private var displayHeightPx: Int,
-    private var displayRotation: Int = Surface.ROTATION_0
+    displayWidthPx: Int,
+    displayHeightPx: Int,
+    displayRotation: Int = Surface.ROTATION_0
 ) {
     private data class SlotState(
         val slot: Int,
@@ -144,21 +152,31 @@ class ProtocolBParser(
         var isDown: Boolean = false,
         var pendingDown: Boolean = false,
         var pendingUp: Boolean = false,
+        var pendingQuickTap: Boolean = false,
+        var pendingReuseLiftFirst: Boolean = false,
+        var prevRawX: Int = 0,
+        var prevRawY: Int = 0,
         var dirtyMove: Boolean = false
     )
 
+    private val lock = Any()
+    private var displayWidthPx: Int = displayWidthPx.coerceAtLeast(240)
+    private var displayHeightPx: Int = displayHeightPx.coerceAtLeast(240)
+    private var displayRotation: Int = displayRotation
     private val slots = LinkedHashMap<Int, SlotState>()
     private var currentSlot: Int = 0
 
     fun updateDisplay(widthPx: Int, heightPx: Int, rotation: Int) {
-        displayWidthPx = widthPx.coerceAtLeast(240)
-        displayHeightPx = heightPx.coerceAtLeast(240)
-        displayRotation = rotation
+        synchronized(lock) {
+            displayWidthPx = widthPx.coerceAtLeast(240)
+            displayHeightPx = heightPx.coerceAtLeast(240)
+            displayRotation = rotation.coerceIn(0, 3)
+        }
     }
 
     /**
      * Parses a single `getevent -lt` line and returns zero or more [DirectTouchEventFrame]s
-     * when a `SYN_REPORT` packet completes a frame.
+     * when a `SYN_REPORT` or `SYN_DROPPED` packet completes a frame.
      */
     fun feedLine(line: String): List<DirectTouchEventFrame> {
         val match = GETEVENT_LINE_REGEX.find(line) ?: return emptyList()
@@ -178,23 +196,28 @@ class ProtocolBParser(
      * Direct event entry point (usable by both `getevent -lt` text streams and binary evdev readers).
      */
     fun feedEvent(type: String, code: String, value: Int, eventTimeMs: Long): List<DirectTouchEventFrame> {
-        when (type) {
-            "EV_ABS", "0003" -> handleAbs(code, value)
-            "EV_SYN", "0000" -> {
-                if (code == "SYN_REPORT" || code == "0000") {
-                    return flushSynReport(eventTimeMs)
+        synchronized(lock) {
+            when (type) {
+                "EV_ABS", "0003" -> handleAbsLocked(code, value)
+                "EV_SYN", "0000" -> {
+                    when (code) {
+                        "SYN_REPORT", "0000" -> return flushSynReportLocked(eventTimeMs)
+                        "SYN_DROPPED", "0003" -> return handleSynDroppedLocked(eventTimeMs)
+                    }
                 }
             }
+            return emptyList()
         }
-        return emptyList()
     }
 
     fun reset() {
-        slots.clear()
-        currentSlot = 0
+        synchronized(lock) {
+            slots.clear()
+            currentSlot = 0
+        }
     }
 
-    private fun handleAbs(code: String, value: Int) {
+    private fun handleAbsLocked(code: String, value: Int) {
         when (code) {
             "ABS_MT_SLOT", "002f" -> {
                 currentSlot = value.coerceAtLeast(0)
@@ -203,13 +226,27 @@ class ProtocolBParser(
             "ABS_MT_TRACKING_ID", "0039" -> {
                 val state = slots.getOrPut(currentSlot) { SlotState(currentSlot) }
                 if (value >= 0) {
-                    state.trackingId = value
-                    if (!state.isDown) {
+                    if (state.isDown && state.pendingUp) {
+                        // Same-slot lift + new touch within one SYN_REPORT packet!
+                        state.pendingReuseLiftFirst = true
+                        state.prevRawX = state.rawX
+                        state.prevRawY = state.rawY
+                        state.pendingUp = false
+                        state.pendingDown = true
+                        state.pendingQuickTap = false
+                    } else if (!state.isDown) {
                         state.pendingDown = true
                         state.pendingUp = false
+                        state.pendingQuickTap = false
                     }
+                    state.trackingId = value
                 } else {
-                    if (state.isDown || state.pendingDown) {
+                    if (state.pendingDown && !state.isDown) {
+                        // Ultra-fast down + up within a single SYN_REPORT packet
+                        state.pendingQuickTap = true
+                        state.pendingDown = false
+                        state.pendingUp = false
+                    } else if (state.isDown) {
                         state.pendingUp = true
                         state.pendingDown = false
                     }
@@ -220,28 +257,77 @@ class ProtocolBParser(
                 val state = slots.getOrPut(currentSlot) { SlotState(currentSlot) }
                 state.rawX = value
                 state.hasX = true
-                if (state.isDown) state.dirtyMove = true
+                if (state.isDown && !state.pendingReuseLiftFirst) state.dirtyMove = true
             }
             "ABS_MT_POSITION_Y", "0036" -> {
                 val state = slots.getOrPut(currentSlot) { SlotState(currentSlot) }
                 state.rawY = value
                 state.hasY = true
-                if (state.isDown) state.dirtyMove = true
+                if (state.isDown && !state.pendingReuseLiftFirst) state.dirtyMove = true
             }
         }
     }
 
-    private fun flushSynReport(eventTimeMs: Long): List<DirectTouchEventFrame> {
+    private fun handleSynDroppedLocked(eventTimeMs: Long): List<DirectTouchEventFrame> {
+        val activeList = buildActivePointerListLocked()
+        slots.clear()
+        currentSlot = 0
+        return if (activeList.isNotEmpty()) {
+            listOf(
+                DirectTouchEventFrame(
+                    actionMasked = MotionEvent.ACTION_CANCEL,
+                    actionIndex = 0,
+                    pointers = activeList,
+                    eventTimeMs = eventTimeMs
+                )
+            )
+        } else {
+            emptyList()
+        }
+    }
+
+    private fun flushSynReportLocked(eventTimeMs: Long): List<DirectTouchEventFrame> {
         val frames = mutableListOf<DirectTouchEventFrame>()
 
-        // 1. Emit DOWN / POINTER_DOWN for any newly touched slots
+        // 0. Handle same-slot reuse: lift the previous finger at its previous coordinates first
+        val reusedSlots = slots.values.filter { it.pendingReuseLiftFirst }
+        for (slot in reusedSlots) {
+            if (slot.isDown) {
+                val newX = slot.rawX
+                val newY = slot.rawY
+                slot.rawX = slot.prevRawX
+                slot.rawY = slot.prevRawY
+                val activeList = buildActivePointerListLocked()
+                val actionIdx = activeList.indexOfFirst { it.pointerId == slot.slot }.coerceAtLeast(0)
+                val isLastPointer = activeList.size <= 1
+                frames.add(
+                    DirectTouchEventFrame(
+                        actionMasked = if (isLastPointer) MotionEvent.ACTION_UP else MotionEvent.ACTION_POINTER_UP,
+                        actionIndex = actionIdx,
+                        pointers = activeList,
+                        eventTimeMs = eventTimeMs
+                    )
+                )
+                slot.rawX = newX
+                slot.rawY = newY
+                slot.isDown = false
+                slot.dirtyMove = false
+            }
+            slot.pendingReuseLiftFirst = false
+        }
+
+        // 1. Emit DOWN / POINTER_DOWN for newly touched slots (only once both X and Y are known)
         val newlyDown = slots.values.filter { it.pendingDown }
         for (slot in newlyDown) {
+            if (!slot.hasX || !slot.hasY) {
+                // Keep pendingDown = true until both axes arrive so we never emit bogus (0, 0)
+                continue
+            }
             val wasEmpty = slots.values.none { it.isDown }
             slot.isDown = true
             slot.pendingDown = false
             slot.dirtyMove = false
-            val activeList = buildActivePointerList()
+            val activeList = buildActivePointerListLocked()
             val actionIdx = activeList.indexOfFirst { it.pointerId == slot.slot }.coerceAtLeast(0)
             frames.add(
                 DirectTouchEventFrame(
@@ -253,11 +339,41 @@ class ProtocolBParser(
             )
         }
 
+        // 1b. Emit same-frame ultra-fast taps (DOWN + UP inside one SYN_REPORT)
+        val quickTaps = slots.values.filter { it.pendingQuickTap }
+        for (slot in quickTaps) {
+            slot.pendingQuickTap = false
+            if (!slot.hasX || !slot.hasY) continue
+            val wasEmpty = slots.values.none { it.isDown }
+            slot.isDown = true
+            val downList = buildActivePointerListLocked()
+            val downIdx = downList.indexOfFirst { it.pointerId == slot.slot }.coerceAtLeast(0)
+            frames.add(
+                DirectTouchEventFrame(
+                    actionMasked = if (wasEmpty) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_POINTER_DOWN,
+                    actionIndex = downIdx,
+                    pointers = downList,
+                    eventTimeMs = eventTimeMs
+                )
+            )
+            val isLast = downList.size <= 1
+            frames.add(
+                DirectTouchEventFrame(
+                    actionMasked = if (isLast) MotionEvent.ACTION_UP else MotionEvent.ACTION_POINTER_UP,
+                    actionIndex = downIdx,
+                    pointers = downList,
+                    eventTimeMs = eventTimeMs + 1L
+                )
+            )
+            slot.isDown = false
+            slot.dirtyMove = false
+        }
+
         // 2. Emit MOVE if any currently-down slot moved
         val moved = slots.values.any { it.isDown && !it.pendingUp && it.dirtyMove }
         if (moved) {
             slots.values.forEach { it.dirtyMove = false }
-            val activeList = buildActivePointerList()
+            val activeList = buildActivePointerListLocked()
             if (activeList.isNotEmpty()) {
                 frames.add(
                     DirectTouchEventFrame(
@@ -277,7 +393,7 @@ class ProtocolBParser(
                 slot.pendingUp = false
                 continue
             }
-            val activeList = buildActivePointerList()
+            val activeList = buildActivePointerListLocked()
             val actionIdx = activeList.indexOfFirst { it.pointerId == slot.slot }.coerceAtLeast(0)
             val isLastPointer = activeList.size <= 1
             frames.add(
@@ -296,7 +412,7 @@ class ProtocolBParser(
         return frames
     }
 
-    private fun buildActivePointerList(): List<DirectPointerPoint> {
+    private fun buildActivePointerListLocked(): List<DirectPointerPoint> {
         return slots.values
             .filter { it.isDown }
             .sortedBy { it.slot }
