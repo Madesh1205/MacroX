@@ -154,6 +154,7 @@ class ProtocolBParser(
         var pendingUp: Boolean = false,
         var pendingQuickTap: Boolean = false,
         var pendingReuseLiftFirst: Boolean = false,
+        var pendingOrphanUp: Boolean = false,
         var prevRawX: Int = 0,
         var prevRawY: Int = 0,
         var dirtyMove: Boolean = false
@@ -165,6 +166,7 @@ class ProtocolBParser(
     private var displayRotation: Int = displayRotation
     private val slots = LinkedHashMap<Int, SlotState>()
     private var currentSlot: Int = 0
+    private var pendingBtnTouchUp: Boolean = false
 
     fun updateDisplay(widthPx: Int, heightPx: Int, rotation: Int) {
         synchronized(lock) {
@@ -187,7 +189,7 @@ class ProtocolBParser(
         val valueHex = match.groupValues[5]
 
         val eventTimeMs = sec * 1000L + (usec / 1000L)
-        val valueInt = parseSignedHex32(valueHex) ?: return emptyList()
+        val valueInt = parseEventValue(valueHex) ?: return emptyList()
 
         return feedEvent(type, code, valueInt, eventTimeMs)
     }
@@ -199,6 +201,7 @@ class ProtocolBParser(
         synchronized(lock) {
             when (type) {
                 "EV_ABS", "0003" -> handleAbsLocked(code, value)
+                "EV_KEY", "0001" -> handleKeyLocked(code, value)
                 "EV_SYN", "0000" -> {
                     when (code) {
                         "SYN_REPORT", "0000" -> return flushSynReportLocked(eventTimeMs)
@@ -214,6 +217,13 @@ class ProtocolBParser(
         synchronized(lock) {
             slots.clear()
             currentSlot = 0
+            pendingBtnTouchUp = false
+        }
+    }
+
+    private fun handleKeyLocked(code: String, value: Int) {
+        if ((code == "BTN_TOUCH" || code == "014a") && value == 0) {
+            pendingBtnTouchUp = true
         }
     }
 
@@ -249,6 +259,9 @@ class ProtocolBParser(
                     } else if (state.isDown) {
                         state.pendingUp = true
                         state.pendingDown = false
+                    } else {
+                        // Pre-existing finger (already down before capture started) lifted
+                        state.pendingOrphanUp = true
                     }
                     state.trackingId = -1
                 }
@@ -387,6 +400,7 @@ class ProtocolBParser(
         }
 
         // 3. Emit POINTER_UP / UP for any lifted slots (before removing them from active list)
+        var emittedAnyUp = false
         val newlyUp = slots.values.filter { it.pendingUp }
         for (slot in newlyUp) {
             if (!slot.isDown) {
@@ -404,9 +418,60 @@ class ProtocolBParser(
                     eventTimeMs = eventTimeMs
                 )
             )
+            emittedAnyUp = true
             slot.isDown = false
             slot.pendingUp = false
             slot.dirtyMove = false
+        }
+
+        // 3b. Emit UP for any pre-existing finger that was already down before capture began
+        val orphanUps = slots.values.filter { it.pendingOrphanUp }
+        for (slot in orphanUps) {
+            slot.pendingOrphanUp = false
+            val liftedPoint = if (slot.hasX && slot.hasY) {
+                val (px, py) = DisplayRotationMapper.mapNormalizedToPixels(
+                    normX = calibration.normalizeX(slot.rawX),
+                    normY = calibration.normalizeY(slot.rawY),
+                    displayRotation = displayRotation,
+                    displayWidthPx = displayWidthPx,
+                    displayHeightPx = displayHeightPx
+                )
+                DirectPointerPoint(pointerId = slot.slot, x = px, y = py)
+            } else {
+                DirectPointerPoint(pointerId = slot.slot, x = -1f, y = -1f)
+            }
+            val activeList = buildActivePointerListLocked()
+            val combined = (activeList + liftedPoint).sortedBy { it.pointerId }
+            val actionIdx = combined.indexOfFirst { it.pointerId == slot.slot }.coerceAtLeast(0)
+            frames.add(
+                DirectTouchEventFrame(
+                    actionMasked = if (activeList.isEmpty()) MotionEvent.ACTION_UP else MotionEvent.ACTION_POINTER_UP,
+                    actionIndex = actionIdx,
+                    pointers = combined,
+                    eventTimeMs = eventTimeMs
+                )
+            )
+            emittedAnyUp = true
+        }
+
+        // 3c. Emit hardware BTN_TOUCH UP sentinel when all fingers left the screen
+        if (pendingBtnTouchUp) {
+            pendingBtnTouchUp = false
+            if (!emittedAnyUp || slots.values.any { it.isDown }) {
+                slots.values.forEach {
+                    it.isDown = false
+                    it.pendingUp = false
+                    it.dirtyMove = false
+                }
+                frames.add(
+                    DirectTouchEventFrame(
+                        actionMasked = MotionEvent.ACTION_UP,
+                        actionIndex = 0,
+                        pointers = listOf(DirectPointerPoint(ALL_TOUCH_RELEASED_POINTER_ID, -1f, -1f)),
+                        eventTimeMs = eventTimeMs
+                    )
+                )
+            }
         }
 
         return frames
@@ -435,9 +500,19 @@ class ProtocolBParser(
     }
 
     companion object {
+        const val ALL_TOUCH_RELEASED_POINTER_ID = -1
+
         private val GETEVENT_LINE_REGEX = Regex(
-            """\[\s*(\d+)\.(\d+)]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)"""
+            """\[\s*(\d+)\.(\d+)]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+|UP|DOWN)"""
         )
+
+        internal fun parseEventValue(rawValue: String): Int? {
+            return when (rawValue.trim().uppercase()) {
+                "UP" -> 0
+                "DOWN" -> 1
+                else -> parseSignedHex32(rawValue)
+            }
+        }
 
         internal fun parseSignedHex32(hex: String): Int? {
             val unsigned = hex.trim().toLongOrNull(16) ?: return null

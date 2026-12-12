@@ -31,7 +31,8 @@ class HoldTriggerTouchController(
     private val onDragStart: () -> Unit = {},
     private val onDragMove: (dx: Int, dy: Int) -> Unit = { _, _ -> },
     private val onDragFinished: () -> Unit = {},
-    private val onVisualHoldChanged: (isHolding: Boolean) -> Unit = {}
+    private val onVisualHoldChanged: (isHolding: Boolean) -> Unit = {},
+    private val shouldIgnoreActionCancelWhileHolding: () -> Boolean = { false }
 ) {
     private var startX: Float = 0f
     private var startY: Float = 0f
@@ -73,7 +74,10 @@ class HoldTriggerTouchController(
         if (!isPressed) return
         val dx = (rawX - startX).roundToInt()
         val dy = (rawY - startY).roundToInt()
-        val exceededSlop = abs(dx) > touchSlopPx || abs(dy) > touchSlopPx
+        // Once Hold-to-Repeat is already active, tolerate normal thumb micro-shifts on the button
+        // while still allowing deliberate drag-away (> 3x touchSlopPx) to stop hold and move the button.
+        val effectiveSlop = if (isHoldActive) touchSlopPx * ACTIVE_HOLD_DRAG_SLOP_MULTIPLIER else touchSlopPx
+        val exceededSlop = abs(dx) > effectiveSlop || abs(dy) > effectiveSlop
 
         if (isDraggable && !isDragging && exceededSlop) {
             // Dragging cancels any pending hold timer so drag gestures never trigger playback
@@ -111,11 +115,21 @@ class HoldTriggerTouchController(
     }
 
     fun onActionCancel() {
+        // In Direct Mode, injecting synthetic touches causes Android's InputDispatcher to send
+        // ACTION_CANCEL to the held overlay button even though the user's physical finger is still
+        // down. When the hardware /dev/input/eventX release monitor is active, preserve the hold
+        // until the hardware monitor signals actual physical finger release (via onExternalCancel).
+        if (isHoldActive && shouldIgnoreActionCancelWhileHolding()) {
+            isPressed = false
+            cancelPendingHold()
+            return
+        }
         cancelInternal(finishDragIfActive = true)
     }
 
     /**
-     * Called when Accessibility disconnects, STOP ALL triggers, or the overlay closes mid-hold.
+     * Called when hardware finger release is detected, Accessibility disconnects, STOP ALL
+     * triggers, or the overlay closes mid-hold.
      */
     fun onExternalCancel() {
         cancelInternal(finishDragIfActive = false)
@@ -154,5 +168,6 @@ class HoldTriggerTouchController(
 
     companion object {
         const val DEFAULT_DRAGGABLE_HOLD_DELAY_MS = 90L
+        const val ACTIVE_HOLD_DRAG_SLOP_MULTIPLIER = 3
     }
 }

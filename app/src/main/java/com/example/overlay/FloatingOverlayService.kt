@@ -47,6 +47,7 @@ import com.example.direct.ActiveRecordingPipeline
 import com.example.direct.DirectConnectionState
 import com.example.direct.DirectDockTouchFilter
 import com.example.direct.DirectEngineStatus
+import com.example.direct.DirectHoldReleaseTracker
 import com.example.direct.DirectTouchEventFrame
 import com.example.direct.DockScreenBounds
 import com.example.direct.RecordingFallbackHooks
@@ -209,6 +210,10 @@ class FloatingOverlayService : Service() {
     private var isFloatingButtonHoldActive: Boolean = false
     private var isVolumeUpHoldActive: Boolean = false
     private var dockPlayHoldController: HoldTriggerTouchController? = null
+    private var directHoldMonitorJob: Job? = null
+    @Volatile
+    private var isDirectHoldMonitorActive: Boolean = false
+    private val directHoldSessionSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     // Coroutine observers
     private var dataObserverJob: Job? = null
@@ -593,6 +598,9 @@ class FloatingOverlayService : Service() {
             container.directCoordinator.engineStatus.collect { directStatus ->
                 updateDirectStatusPill(directStatus)
                 if (wasDirectActive && !directStatus.isActive) {
+                    if (isDirectHoldMonitorActive) {
+                        stopHoldFromHardwareRelease()
+                    }
                     if (isDirectPassiveRecording && dockState == DockState.DOCK_RECORDING) {
                         isDirectPassiveRecording = false
                         stopDirectPassiveCaptureAsync()
@@ -842,16 +850,21 @@ class FloatingOverlayService : Service() {
             onHoldStart = {
                 isDockPlayHoldActive = true
                 syncAutoHideConditions()
-                startDockHoldPlayback(fromScreenTouchHold = true)
+                startScreenHoldWithOptionalHardwareMonitor(
+                    buttonBounds = getViewScreenBounds(playBtn),
+                    onReadyToPlay = { startDockHoldPlayback(fromScreenTouchHold = true) }
+                )
             },
             onHoldStop = {
                 isDockPlayHoldActive = false
+                stopDirectHoldReleaseMonitor()
                 container.playbackEngine.stopAll()
                 syncAutoHideConditions()
             },
             onVisualHoldChanged = { holding ->
                 updateDockPlayHoldVisual(holding)
-            }
+            },
+            shouldIgnoreActionCancelWhileHolding = { isDirectHoldMonitorActive }
         )
         dockPlayHoldController = playHoldController
         playBtn.setOnTouchListener { _, event ->
@@ -1598,12 +1611,16 @@ class FloatingOverlayService : Service() {
         val isPlaying = state is PlaybackState.Playing
         idlePlayBtn?.apply {
             background = circleDrawable(
-                fillColor = if (isPlaying) COLOR_STATUS_ERROR else COLOR_ELECTRIC_PURPLE,
-                strokeColor = if (isPlaying) COLOR_TEXT_PRIMARY else Color.TRANSPARENT
+                fillColor = when {
+                    isDockPlayHoldActive -> COLOR_STATUS_WARNING
+                    isPlaying -> COLOR_STATUS_ERROR
+                    else -> COLOR_ELECTRIC_PURPLE
+                },
+                strokeColor = if (isPlaying || isDockPlayHoldActive) COLOR_TEXT_PRIMARY else Color.TRANSPARENT
             )
             setImageDrawable(
                 DockIconDrawable(
-                    iconType = if (isPlaying) DockIconType.STOP else DockIconType.PLAY,
+                    iconType = if (isPlaying && !isDockPlayHoldActive) DockIconType.STOP else DockIconType.PLAY,
                     tintColor = COLOR_TEXT_PRIMARY,
                     sizePx = dpToPx(18)
                 )
@@ -2410,10 +2427,14 @@ class FloatingOverlayService : Service() {
                     onHoldStart = {
                         isFloatingButtonHoldActive = true
                         syncAutoHideConditions()
-                        startFloatingButtonHoldPlayback(config.id)
+                        startScreenHoldWithOptionalHardwareMonitor(
+                            buttonBounds = getViewScreenBounds(btnView),
+                            onReadyToPlay = { startFloatingButtonHoldPlayback(config.id) }
+                        )
                     },
                     onHoldStop = {
                         isFloatingButtonHoldActive = false
+                        stopDirectHoldReleaseMonitor()
                         container.playbackEngine.stopAll()
                         syncAutoHideConditions()
                     },
@@ -2447,7 +2468,8 @@ class FloatingOverlayService : Service() {
                                 isPlaying = holding || isButtonPlaying(managed.config)
                             )
                         }
-                    }
+                    },
+                    shouldIgnoreActionCancelWhileHolding = { isDirectHoldMonitorActive }
                 )
 
                 btnView.setOnTouchListener { _, event ->
@@ -2469,15 +2491,29 @@ class FloatingOverlayService : Service() {
                 floatingButtonViews[config.id] = ManagedButtonView(config, btnView, params, touchController)
             } else {
                 val updatedView = existing.view
-                styleMacroButtonView(updatedView, config, isPlaying = isButtonPlaying(config))
-                existing.params.width = sizePx
-                existing.params.height = sizePx
+                styleMacroButtonView(
+                    updatedView,
+                    config,
+                    isPlaying = existing.touchController.isHoldActive || isButtonPlaying(config)
+                )
+                var layoutChanged = false
+                if (existing.params.width != sizePx || existing.params.height != sizePx) {
+                    existing.params.width = sizePx
+                    existing.params.height = sizePx
+                    layoutChanged = true
+                }
                 if (abs(existing.config.posX - config.posX) > 4 || abs(existing.config.posY - config.posY) > 4) {
                     existing.params.x = clampedX
                     existing.params.y = clampedY
+                    layoutChanged = true
                 }
-                updatedView.visibility = if (shouldBeVisible) View.VISIBLE else View.GONE
-                safeUpdateViewLayout(updatedView, existing.params)
+                val targetVis = if (shouldBeVisible) View.VISIBLE else View.GONE
+                if (updatedView.visibility != targetVis) {
+                    updatedView.visibility = targetVis
+                }
+                if (layoutChanged) {
+                    safeUpdateViewLayout(updatedView, existing.params)
+                }
                 floatingButtonViews[config.id] = existing.copy(config = config)
             }
         }
@@ -2653,7 +2689,118 @@ class FloatingOverlayService : Service() {
     private fun isAnyHoldActive(): Boolean =
         isDockPlayHoldActive || isFloatingButtonHoldActive || isVolumeUpHoldActive
 
+    private fun isAnyScreenHoldActive(): Boolean =
+        isDockPlayHoldActive || isFloatingButtonHoldActive
+
+    private fun getViewScreenBounds(view: View?): DockScreenBounds? {
+        if (view == null || view.width <= 0 || view.height <= 0) return null
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        return DockScreenBounds(
+            left = loc[0],
+            top = loc[1],
+            right = loc[0] + view.width,
+            bottom = loc[1] + view.height
+        )
+    }
+
+    /**
+     * When Direct Mode is active with raw `/dev/input/eventX` access, starts a lightweight hardware
+     * finger-release monitor BEFORE injecting the first macro batch. This allows Hold-to-Repeat to
+     * survive Android InputDispatcher's synthetic `ACTION_CANCEL` on the held overlay button and
+     * continue repeating smoothly until the physical finger actually lifts off the screen.
+     */
+    private fun startScreenHoldWithOptionalHardwareMonitor(
+        buttonBounds: DockScreenBounds?,
+        onReadyToPlay: () -> Unit
+    ) {
+        val seq = directHoldSessionSeq.incrementAndGet()
+        directHoldMonitorJob?.cancel()
+        directHoldMonitorJob = null
+        isDirectHoldMonitorActive = false
+
+        val directStatus = container.directCoordinator.engineStatus.value
+        val canUseHardwareMonitor = BuildConfig.DIRECT_MODE_ENABLED &&
+            currentSettings.preferDirectMode &&
+            directStatus.isActive &&
+            directStatus.capabilities.canCaptureRawTouch &&
+            dockState != DockState.DOCK_RECORDING &&
+            !isDirectPassiveRecording
+
+        if (!canUseHardwareMonitor) {
+            onReadyToPlay()
+            return
+        }
+
+        val (width, height) = getScreenDimensions()
+        val rotation = currentDisplayRotation()
+        val tracker = DirectHoldReleaseTracker(
+            buttonBounds = buttonBounds,
+            marginPx = dpToPx(36f).toFloat()
+        )
+
+        directHoldMonitorJob = serviceScope.launch {
+            val started: Boolean = withContext(Dispatchers.IO) {
+                runCatching {
+                    container.directCoordinator.directEngine.startCapture(
+                        displayWidth = width,
+                        displayHeight = height,
+                        displayRotation = rotation,
+                        onFrame = { frame ->
+                            if (directHoldSessionSeq.get() == seq && tracker.onHardwareFrame(frame)) {
+                                serviceScope.launch {
+                                    if (directHoldSessionSeq.get() == seq) {
+                                        stopHoldFromHardwareRelease()
+                                    }
+                                }
+                            }
+                        },
+                        onDisconnected = { _ ->
+                            serviceScope.launch {
+                                if (directHoldSessionSeq.get() == seq) {
+                                    stopHoldFromHardwareRelease()
+                                }
+                            }
+                        }
+                    ).isSuccess
+                }.getOrDefault(false)
+            }
+
+            if (directHoldSessionSeq.get() != seq || !isAnyScreenHoldActive()) {
+                if (started && !isDirectPassiveRecording) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching { container.directCoordinator.directEngine.stopCapture() }
+                    }
+                }
+                return@launch
+            }
+
+            isDirectHoldMonitorActive = started
+            onReadyToPlay()
+        }
+    }
+
+    private fun stopDirectHoldReleaseMonitor() {
+        directHoldSessionSeq.incrementAndGet()
+        directHoldMonitorJob?.cancel()
+        directHoldMonitorJob = null
+        val wasActive = isDirectHoldMonitorActive
+        isDirectHoldMonitorActive = false
+        if (wasActive && !isDirectPassiveRecording) {
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching { container.directCoordinator.directEngine.stopCapture() }
+            }
+        }
+    }
+
+    private fun stopHoldFromHardwareRelease() {
+        stopDirectHoldReleaseMonitor()
+        cancelAllActiveHoldTriggers()
+        container.playbackEngine.stopAll()
+    }
+
     private fun cancelAllActiveHoldTriggers() {
+        stopDirectHoldReleaseMonitor()
         isDockPlayHoldActive = false
         isFloatingButtonHoldActive = false
         isVolumeUpHoldActive = false

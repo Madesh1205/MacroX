@@ -274,6 +274,16 @@ class PlaybackEngine(
                                     )
                                     return@launch
                                 }
+                                if (repeatMode == RepeatMode.HOLD_TO_REPEAT &&
+                                    !fromScreenTouchHold &&
+                                    isActive &&
+                                    sessionSequence.get() == sessionId
+                                ) {
+                                    // Hardware Volume Up Hold: continue repeating until the key is released
+                                    // even if a transient screen touch cancelled one Accessibility batch.
+                                    delay(40L)
+                                    break
+                                }
                                 safeLogWarn("Gesture cancelled during '${macro.name}'")
                                 updateStateIfCurrent(
                                     sessionId,
