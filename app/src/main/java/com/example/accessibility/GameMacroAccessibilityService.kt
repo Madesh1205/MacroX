@@ -1,6 +1,7 @@
 package com.example.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.graphics.Rect
 import android.os.Build
@@ -11,7 +12,10 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import com.example.GameMacroApplication
+import com.example.recording.RecordingEngine
+import com.example.recording.RecordingStatus
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,7 +28,10 @@ import kotlin.coroutines.resume
 sealed class GestureDispatchOutcome {
     data object Completed : GestureDispatchOutcome()
     data object Cancelled : GestureDispatchOutcome()
-    data class Failed(val reason: String) : GestureDispatchOutcome()
+    data class Failed(
+        val reason: String,
+        val rejectedBySystem: Boolean = false
+    ) : GestureDispatchOutcome()
 }
 
 /**
@@ -48,6 +55,9 @@ object AccessibilityServiceBridge {
     var volumeDownStopEnabled: Boolean = true
 
     @Volatile
+    var volumeUpHoldEnabled: Boolean = true
+
+    @Volatile
     private var toolbarBoundsProvider: (() -> Rect?)? = null
 
     @Volatile
@@ -55,6 +65,12 @@ object AccessibilityServiceBridge {
 
     @Volatile
     private var onEmergencyStopRequested: (() -> Unit)? = null
+
+    @Volatile
+    private var onVolumeUpHoldStartListener: (() -> Unit)? = null
+
+    @Volatile
+    private var onVolumeUpHoldStopListener: (() -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingDispatchContinuation =
@@ -84,6 +100,22 @@ object AccessibilityServiceBridge {
         onEmergencyStopRequested = listener
     }
 
+    fun registerVolumeUpHoldListeners(
+        onStart: (() -> Unit)?,
+        onStop: (() -> Unit)?
+    ) {
+        onVolumeUpHoldStartListener = onStart
+        onVolumeUpHoldStopListener = onStop
+    }
+
+    internal fun notifyVolumeUpHoldStart() {
+        onVolumeUpHoldStartListener?.invoke()
+    }
+
+    internal fun notifyVolumeUpHoldStop() {
+        onVolumeUpHoldStopListener?.invoke()
+    }
+
     fun registerToolbarInterceptHandler(
         boundsProvider: (() -> Rect?)?,
         onToolbarTap: ((rawX: Float, rawY: Float) -> Unit)?
@@ -92,15 +124,13 @@ object AccessibilityServiceBridge {
         onToolbarTouchDuringMotionCapture = onToolbarTap
     }
 
-    internal fun handleToolbarHitTest(rawX: Float, rawY: Float, actionMasked: Int): Boolean {
+    internal fun isInToolbarBounds(rawX: Float, rawY: Float): Boolean {
         val bounds = toolbarBoundsProvider?.invoke() ?: return false
-        if (bounds.contains(rawX.toInt(), rawY.toInt())) {
-            if (actionMasked == MotionEvent.ACTION_UP) {
-                onToolbarTouchDuringMotionCapture?.invoke(rawX, rawY)
-            }
-            return true
-        }
-        return false
+        return bounds.contains(rawX.toInt(), rawY.toInt())
+    }
+
+    internal fun dispatchToolbarTap(rawX: Float, rawY: Float) {
+        onToolbarTouchDuringMotionCapture?.invoke(rawX, rawY)
     }
 
     internal fun triggerEmergencyStop() {
@@ -109,8 +139,21 @@ object AccessibilityServiceBridge {
     }
 
     /**
-     * Enables or disables Android 14+ (API 34+) AccessibilityService touchscreen motion capture.
-     * Always returns false on Android 10–13 where this platform API does not exist.
+     * Returns true if Android system-level Touch Exploration (such as TalkBack) is currently
+     * active. On Android 14+, active Touch Exploration takes precedence over raw
+     * SOURCE_TOUCHSCREEN delivery in AccessibilityService.onMotionEvent().
+     */
+    fun isTouchExplorationActive(): Boolean {
+        return serviceRef?.get()?.isSystemTouchExplorationActive() == true
+    }
+
+    fun getMotionCaptureDiagnostics(): MotionCaptureDiagnostics? {
+        return serviceRef?.get()?.getMotionCaptureDiagnostics()
+    }
+
+    /**
+     * Enables or disables Android 14+ (API 34+) AccessibilityService touchscreen motion capture
+     * idempotently. Always returns false on Android 10–13 where this platform API does not exist.
      */
     fun setTouchscreenMotionCapture(enabled: Boolean): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -126,14 +169,32 @@ object AccessibilityServiceBridge {
         return result
     }
 
-    suspend fun dispatchGesture(gesture: GestureDescription): GestureDispatchOutcome {
-        if (serviceRef?.get() == null) {
-            return GestureDispatchOutcome.Failed("Accessibility Service disconnected.")
+    /**
+     * Checks both live AccessibilityService connection AND that Android granted
+     * CAPABILITY_CAN_PERFORM_GESTURES to this service instance.
+     */
+    fun canDispatchGestures(): Boolean {
+        val service = serviceRef?.get() ?: return false
+        if (!_isConnected.value) return false
+        val info = runCatching { service.serviceInfo }.getOrNull() ?: return true
+        return (info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+    }
+
+    suspend fun dispatchGesture(
+        gesture: GestureDescription,
+        gestureId: String = ""
+    ): GestureDispatchOutcome {
+        val logPrefix = if (gestureId.isNotEmpty()) "[$gestureId] " else ""
+        if (!canDispatchGestures()) {
+            val reason = "Accessibility Service disconnected or lacks CAPABILITY_CAN_PERFORM_GESTURES."
+            Log.w(TAG, "${logPrefix}dispatchGesture aborted: $reason")
+            return GestureDispatchOutcome.Failed(reason)
         }
 
         return suspendCancellableCoroutine { cont ->
             pendingDispatchContinuation.getAndSet(cont)?.let { previous ->
                 if (previous.isActive) {
+                    Log.w(TAG, "${logPrefix}Previous pending gesture continuation superseded; marking Cancelled.")
                     previous.resume(GestureDispatchOutcome.Cancelled)
                 }
             }
@@ -155,8 +216,10 @@ object AccessibilityServiceBridge {
                     return@post
                 }
                 val activeService = serviceRef?.get()
-                if (activeService == null) {
-                    finishWith(GestureDispatchOutcome.Failed("Accessibility Service disconnected."))
+                if (activeService == null || !canDispatchGestures()) {
+                    val reason = "Accessibility Service disconnected or lacks gesture capability."
+                    Log.w(TAG, "${logPrefix}dispatchGesture aborted on main thread: $reason")
+                    finishWith(GestureDispatchOutcome.Failed(reason))
                     return@post
                 }
                 try {
@@ -164,27 +227,32 @@ object AccessibilityServiceBridge {
                         gesture,
                         object : AccessibilityService.GestureResultCallback() {
                             override fun onCompleted(gestureDescription: GestureDescription?) {
+                                Log.d(TAG, "${logPrefix}GestureResultCallback.onCompleted()")
                                 finishWith(GestureDispatchOutcome.Completed)
                             }
 
                             override fun onCancelled(gestureDescription: GestureDescription?) {
+                                Log.w(TAG, "${logPrefix}GestureResultCallback.onCancelled()")
                                 finishWith(GestureDispatchOutcome.Cancelled)
                             }
                         },
                         mainHandler
                     )
                     if (!accepted) {
+                        val reason = "AccessibilityService.dispatchGesture() returned false (rejected by Android input pipeline)."
+                        Log.w(TAG, "${logPrefix}$reason")
                         finishWith(
                             GestureDispatchOutcome.Failed(
-                                "Android rejected gesture dispatch. Ensure no other modal or gesture conflict is active."
+                                reason = reason,
+                                rejectedBySystem = true
                             )
                         )
                     }
                 } catch (e: Exception) {
-                    Log.e(TAG, "dispatchGesture threw exception", e)
+                    Log.e(TAG, "${logPrefix}dispatchGesture threw exception", e)
                     finishWith(
                         GestureDispatchOutcome.Failed(
-                            e.message ?: "Gesture dispatch failed due to system restriction."
+                            reason = e.message ?: "Gesture dispatch failed due to system restriction."
                         )
                     )
                 }
@@ -195,16 +263,98 @@ object AccessibilityServiceBridge {
 
 class GameMacroAccessibilityService : AccessibilityService() {
 
-    private var activeToolbarTouchPointer: Int = -1
+    private val volumeKeyController = VolumeKeyController()
+
+    @Volatile
+    private var serviceConnected: Boolean = false
+
+    @Volatile
+    private var loggedMoveInCurrentGesture: Boolean = false
+
+    private val motionCaptureController by lazy {
+        AccessibilityMotionCaptureController(
+            adapter = object : MotionCaptureServiceAdapter {
+                override val apiLevel: Int
+                    get() = Build.VERSION.SDK_INT
+
+                override val isServiceConnected: Boolean
+                    get() = serviceConnected
+
+                override val isTouchExplorationActive: Boolean
+                    get() = isSystemTouchExplorationActive()
+
+                override fun getServiceInfoSnapshot(): MotionCaptureServiceInfoSnapshot? {
+                    val info = runCatching { serviceInfo }.getOrNull() ?: return null
+                    val sources = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        info.motionEventSources
+                    } else {
+                        0
+                    }
+                    return MotionCaptureServiceInfoSnapshot(
+                        flags = info.flags,
+                        capabilities = info.capabilities,
+                        motionEventSources = sources
+                    )
+                }
+
+                override fun applyServiceInfo(flags: Int, motionEventSources: Int): Boolean {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+                    return try {
+                        val info = serviceInfo ?: return false
+                        info.flags = flags
+                        info.motionEventSources = motionEventSources
+                        setServiceInfo(info)
+                        true
+                    } catch (e: Exception) {
+                        Log.e(TAG, "applyServiceInfo(sources=0x${motionEventSources.toString(16)}) failed", e)
+                        false
+                    }
+                }
+            },
+            logger = { level, message ->
+                when (level) {
+                    "E" -> Log.e(TAG, message)
+                    "W" -> Log.w(TAG, message)
+                    else -> Log.i(TAG, message)
+                }
+            }
+        )
+    }
+
+    internal fun isSystemTouchExplorationActive(): Boolean {
+        return runCatching {
+            val am = getSystemService(ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            am?.isTouchExplorationEnabled == true
+        }.getOrDefault(false)
+    }
+
+    internal fun getMotionCaptureDiagnostics(): MotionCaptureDiagnostics =
+        motionCaptureController.getDiagnostics()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        // Guarantee motion event interception is OFF by default so normal touch is never blocked
-        updateMotionEventCapture(false)
+        serviceConnected = true
+        // Guarantee motion event interception is OFF by default and FLAG_REQUEST_TOUCH_EXPLORATION_MODE is absent
+        motionCaptureController.onServiceConnected()
+        volumeKeyController.reset()
         AccessibilityServiceBridge.attach(this)
+
+        val info = runCatching { serviceInfo }.getOrNull()
+        val flagsHex = info?.flags?.toString(16) ?: "null"
+        val capsHex = info?.capabilities?.toString(16) ?: "null"
+        val sourcesHex = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && info != null) {
+            info.motionEventSources.toString(16)
+        } else {
+            "n/a"
+        }
+        val hasTouchExploreFlag = info != null &&
+            (info.flags and AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE) != 0
         Log.i(
             TAG,
-            "Connected. API=${Build.VERSION.SDK_INT}, maxStrokes=${GestureDescription.getMaxStrokeCount()}, maxDuration=${GestureDescription.getMaxGestureDuration()}"
+            "Connected. API=${Build.VERSION.SDK_INT}, flags=0x$flagsHex, caps=0x$capsHex, " +
+                "motionSources=0x$sourcesHex, touchExploreFlag=$hasTouchExploreFlag, " +
+                "systemTouchExplore=${isSystemTouchExplorationActive()}, " +
+                "maxStrokes=${GestureDescription.getMaxStrokeCount()}, maxDuration=${GestureDescription.getMaxGestureDuration()}"
         )
     }
 
@@ -214,76 +364,127 @@ class GameMacroAccessibilityService : AccessibilityService() {
 
     override fun onMotionEvent(event: MotionEvent) {
         super.onMotionEvent(event)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
-        if (!AccessibilityServiceBridge.isMotionCaptureActive.value) return
-        if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return
-
         val actionMasked = event.actionMasked
+        val pointerCount = event.pointerCount
         val actionIndex = event.actionIndex
-        if (actionIndex !in 0 until event.pointerCount) return
-        val pointerId = event.getPointerId(actionIndex)
-        val rawX = event.getRawX(actionIndex)
-        val rawY = event.getRawY(actionIndex)
+        val validIndex = pointerCount > 0 && actionIndex in 0 until pointerCount
+        val actionPointerId = if (validIndex) event.getPointerId(actionIndex) else -1
+        val primaryPointerId = if (pointerCount > 0) event.getPointerId(0) else -1
+        val rawX = if (validIndex) RecordingEngine.extractDisplayX(event, actionIndex) else 0f
+        val rawY = if (validIndex) RecordingEngine.extractDisplayY(event, actionIndex) else 0f
 
-        // Allow taps on the floating recording toolbar to stop/pause capture seamlessly
-        if (actionMasked == MotionEvent.ACTION_DOWN) {
-            if (AccessibilityServiceBridge.handleToolbarHitTest(rawX, rawY, actionMasked)) {
-                activeToolbarTouchPointer = pointerId
-                return
+        val app = application as? GameMacroApplication
+        val isRecordingActive =
+            app?.container?.recordingEngine?.state?.value?.status == RecordingStatus.RECORDING
+
+        val decision = motionCaptureController.routeMotionEvent(
+            source = event.source,
+            actionMasked = actionMasked,
+            actionIndex = actionIndex,
+            pointerCount = pointerCount,
+            actionPointerId = actionPointerId,
+            primaryPointerId = primaryPointerId,
+            rawX = rawX,
+            rawY = rawY,
+            isRecordingActive = isRecordingActive,
+            isInToolbarBounds = { x, y -> AccessibilityServiceBridge.isInToolbarBounds(x, y) }
+        )
+
+        // Diagnostic logging proving onMotionEvent() delivery and routing decisions
+        val shouldLog = when (actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                loggedMoveInCurrentGesture = false
+                true
             }
+            MotionEvent.ACTION_MOVE -> {
+                if (!loggedMoveInCurrentGesture) {
+                    loggedMoveInCurrentGesture = true
+                    true
+                } else {
+                    false
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_POINTER_UP,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> true
+            else -> decision is MotionEventRouteDecision.Ignored
         }
-        if (activeToolbarTouchPointer == pointerId) {
-            if (actionMasked == MotionEvent.ACTION_UP || actionMasked == MotionEvent.ACTION_CANCEL) {
-                AccessibilityServiceBridge.handleToolbarHitTest(rawX, rawY, actionMasked)
-                activeToolbarTouchPointer = -1
-            }
-            return
+        if (shouldLog) {
+            Log.d(
+                TAG,
+                "onMotionEvent action=${AccessibilityMotionCaptureController.actionName(actionMasked)} " +
+                    "source=0x${event.source.toString(16)} pointers=$pointerCount " +
+                    "ptrId=$actionPointerId xy=(${rawX.toInt()},${rawY.toInt()}) " +
+                    "eventTime=${event.eventTime} decision=$decision"
+            )
         }
 
-        val app = application as? GameMacroApplication ?: return
-        app.container.recordingEngine.onMotionEvent(event)
+        when (decision) {
+            MotionEventRouteDecision.ForwardToRecorder -> {
+                // Forward synchronously on main thread before Android recycles MotionEvent
+                app?.container?.recordingEngine?.onMotionEvent(event)
+            }
+            is MotionEventRouteDecision.ConsumedByToolbar -> {
+                if (decision.triggerTap) {
+                    AccessibilityServiceBridge.dispatchToolbarTap(rawX, rawY)
+                }
+            }
+            is MotionEventRouteDecision.Ignored -> Unit
+        }
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
-        if (AccessibilityServiceBridge.volumeDownStopEnabled &&
-            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
-            event.action == KeyEvent.ACTION_DOWN
-        ) {
-            val app = application as? GameMacroApplication
-            val isPlaying = app?.container?.playbackEngine?.state?.value is com.example.playback.PlaybackState.Playing
-            val isCapturing = AccessibilityServiceBridge.isMotionCaptureActive.value
-            if (isPlaying || isCapturing) {
+        val app = application as? GameMacroApplication
+        val isPlaying = app?.container?.playbackEngine?.state?.value is com.example.playback.PlaybackState.Playing
+        val isCapturing = AccessibilityServiceBridge.isMotionCaptureActive.value
+        val isOverlayActive = com.example.overlay.OverlayServiceState.isMacroOverlayActive.value
+        val isRecordingActive = com.example.overlay.OverlayServiceState.isRecordingOverlayActive.value
+
+        val handled = volumeKeyController.onKeyEvent(
+            keyCode = event.keyCode,
+            action = event.action,
+            repeatCount = event.repeatCount,
+            volumeDownStopEnabled = AccessibilityServiceBridge.volumeDownStopEnabled,
+            volumeUpHoldEnabled = AccessibilityServiceBridge.volumeUpHoldEnabled,
+            isOverlayActive = isOverlayActive,
+            isRecordingActive = isRecordingActive,
+            isPlaybackOrCaptureActive = isPlaying || isCapturing,
+            onEmergencyStop = {
                 Log.i(TAG, "Volume Down emergency stop triggered")
                 app?.container?.playbackEngine?.stopAll()
                 AccessibilityServiceBridge.triggerEmergencyStop()
-                return true
+            },
+            onVolumeUpHoldStart = {
+                Log.i(TAG, "Volume Up hold-to-repeat started")
+                AccessibilityServiceBridge.notifyVolumeUpHoldStart()
+            },
+            onVolumeUpHoldStop = {
+                Log.i(TAG, "Volume Up hold-to-repeat stopped on release")
+                app?.container?.playbackEngine?.stopAll()
+                AccessibilityServiceBridge.notifyVolumeUpHoldStop()
             }
-        }
-        return super.onKeyEvent(event)
+        )
+        return if (handled) true else super.onKeyEvent(event)
     }
 
     internal fun updateMotionEventCapture(enabled: Boolean): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
-        return try {
-            val info = serviceInfo ?: return false
-            info.motionEventSources = if (enabled) InputDevice.SOURCE_TOUCHSCREEN else 0
-            setServiceInfo(info)
-            Log.i(TAG, "Updated Android 14+ motionEventSources=$enabled")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to update motionEventSources", e)
-            false
-        }
+        val result = motionCaptureController.setTouchscreenCaptureEnabled(enabled)
+        return result is MotionCaptureToggleResult.Applied
     }
 
     override fun onInterrupt() {
         Log.w(TAG, "AccessibilityService interrupted")
         updateMotionEventCapture(false)
+        volumeKeyController.reset { AccessibilityServiceBridge.notifyVolumeUpHoldStop() }
         (application as? GameMacroApplication)?.container?.playbackEngine?.stopAll()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         updateMotionEventCapture(false)
+        serviceConnected = false
+        motionCaptureController.resetOnDisconnect()
+        volumeKeyController.reset { AccessibilityServiceBridge.notifyVolumeUpHoldStop() }
         (application as? GameMacroApplication)?.container?.playbackEngine?.stopAll()
         AccessibilityServiceBridge.detach(this)
         return super.onUnbind(intent)
@@ -291,6 +492,9 @@ class GameMacroAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         updateMotionEventCapture(false)
+        serviceConnected = false
+        motionCaptureController.resetOnDisconnect()
+        volumeKeyController.reset { AccessibilityServiceBridge.notifyVolumeUpHoldStop() }
         AccessibilityServiceBridge.detach(this)
         super.onDestroy()
     }

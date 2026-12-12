@@ -29,6 +29,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import com.example.model.AppSettings
 import com.example.model.FloatingButtonConfig
 import com.example.model.MacroData
+import com.example.overlay.DockAutoHideController
 import com.example.permissions.PermissionStatus
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.FloatingButtonPreview
@@ -69,6 +72,7 @@ import com.example.ui.theme.BrightPurple
 import com.example.ui.theme.ButtonColorPresets
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.PurpleSubtle
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.SurfaceDivider
 import com.example.ui.theme.SurfaceElevated
@@ -92,7 +96,9 @@ fun FloatingControlsScreen(
     onUpdateButton: (FloatingButtonConfig) -> Unit,
     onDeleteButton: (Long) -> Unit,
     onResetPositions: () -> Unit,
-    onUpdateCollapsedByDefault: (Boolean) -> Unit
+    onUpdateCollapsedByDefault: (Boolean) -> Unit,
+    onUpdateDockAutoHideDelaySec: (Int) -> Unit,
+    onUpdateAutoCreateButtonOnQuickSave: (Boolean) -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -203,6 +209,71 @@ fun FloatingControlsScreen(
                                 checkedTrackColor = ElectricPurple,
                                 uncheckedTrackColor = SurfaceElevated
                             )
+                        )
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = SurfaceDivider)
+
+                    Text(
+                        text = "Auto-Hide Dock Delay",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Tuck the idle dock to a screen edge automatically",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DockAutoHideController.DELAY_PRESETS_SEC.forEach { sec ->
+                            FilterChip(
+                                selected = settings.dockAutoHideDelaySec == sec,
+                                onClick = { onUpdateDockAutoHideDelaySec(sec) },
+                                label = { Text(if (sec == 0) "Off" else "${sec}s", maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PurpleSubtle,
+                                    selectedLabelColor = BrightPurple
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("floating_autohide_${sec}s")
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = SurfaceDivider)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-Create Button on Quick-Save",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Spawn a non-overlapping trigger button after each saved recording",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = settings.autoCreateButtonOnQuickSave,
+                            onCheckedChange = onUpdateAutoCreateButtonOnQuickSave,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = TextPrimary,
+                                checkedTrackColor = ElectricPurple,
+                                uncheckedTrackColor = SurfaceElevated
+                            ),
+                            modifier = Modifier.testTag("floating_auto_create_btn_switch")
                         )
                     }
 

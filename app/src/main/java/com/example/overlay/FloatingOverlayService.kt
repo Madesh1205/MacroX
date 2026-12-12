@@ -15,6 +15,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -22,8 +23,11 @@ import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.util.Log
 import android.util.TypedValue
+import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
@@ -33,18 +37,27 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.example.BuildConfig
 import com.example.GameMacroApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.accessibility.AccessibilityServiceBridge
+import com.example.direct.ActivePlaybackBackend
+import com.example.direct.ActiveRecordingPipeline
+import com.example.direct.DirectConnectionState
+import com.example.direct.DirectEngineStatus
 import com.example.model.AppSettings
 import com.example.model.DockEdge
 import com.example.model.FloatingButtonConfig
 import com.example.model.MacroData
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
+import com.example.playback.AccessibilityGestureBatchDispatcher
 import com.example.playback.GestureScheduler
 import com.example.playback.PlaybackState
+import com.example.recording.LiveEchoOutcome
+import com.example.recording.LiveTouchEchoCoordinator
+import com.example.recording.OverlaySuspendResult
 import com.example.recording.QuickSaveRecordingHandler
 import com.example.recording.QuickSaveResult
 import com.example.recording.RecordingStatus
@@ -60,8 +73,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -128,6 +143,7 @@ class FloatingOverlayService : Service() {
     private var idleMacroChipChevron: ImageView? = null
     private var idleRecordBtn: ImageView? = null
     private var idleButtonsToggleBtn: ImageView? = null
+    private var idleDirectPill: TextView? = null
 
     // Quick Drawer views
     private var drawerContainer: LinearLayout? = null
@@ -146,12 +162,14 @@ class FloatingOverlayService : Service() {
 
     // Full-screen Overlay Touch Pad (Android 10-15)
     private var touchPadView: TouchTrailOverlayView? = null
+    private var touchPadParams: WindowManager.LayoutParams? = null
 
     // Floating trigger buttons
     private data class ManagedButtonView(
         val config: FloatingButtonConfig,
         val view: TextView,
-        val params: WindowManager.LayoutParams
+        val params: WindowManager.LayoutParams,
+        val touchController: HoldTriggerTouchController
     )
 
     private val floatingButtonViews = LinkedHashMap<Long, ManagedButtonView>()
@@ -167,11 +185,24 @@ class FloatingOverlayService : Service() {
     private var expandedDockY: Int = 220
     private var hasAppliedInitialDockPos: Boolean = false
 
-    // Recording session state
+    // Recording & Live Touch Echo state
     private var recMode: RecordingMode = RecordingMode.OVERLAY_CAPTURE
+    private var isDirectPassiveRecording: Boolean = false
+    private var isDirectCaptureStreaming: Boolean = false
     private var recShowTrails: Boolean = true
     private var isSavingRecording: Boolean = false
     private var lastToastErrorMessage: String? = null
+    private var hasShownEchoA11yNotice: Boolean = false
+    private var liveEchoSessionJob: Job? = null
+    private var lastCaptureLayerMode: RecordingMode? = null
+    private var lastCaptureLayerActive: Boolean? = null
+
+    // Auto-hide & Hold-to-Repeat state
+    private var isDockDragging: Boolean = false
+    private var isDockPlayHoldActive: Boolean = false
+    private var isFloatingButtonHoldActive: Boolean = false
+    private var isVolumeUpHoldActive: Boolean = false
+    private var dockPlayHoldController: HoldTriggerTouchController? = null
 
     // Coroutine observers
     private var dataObserverJob: Job? = null
@@ -179,6 +210,26 @@ class FloatingOverlayService : Service() {
     private var recTimerJob: Job? = null
     private var recStateObserverJob: Job? = null
     private var a11yDisconnectObserverJob: Job? = null
+    private var directStatusObserverJob: Job? = null
+    private var directCaptureControlJob: Job? = null
+
+    private val autoHideController: DockAutoHideController by lazy {
+        DockAutoHideController(scope = serviceScope) {
+            if (dockState == DockState.DOCK_IDLE && !isDockDragging && !isAnyHoldActive()) {
+                snapAndHideToEdge()
+            }
+        }
+    }
+
+    private val liveTouchEchoCoordinator: LiveTouchEchoCoordinator by lazy {
+        LiveTouchEchoCoordinator(
+            dispatcher = AccessibilityGestureBatchDispatcher,
+            suspendCapture = { suspendCaptureForEcho() },
+            restoreCapture = { restoreCaptureAfterEcho() },
+            onSuspendClock = { container.recordingEngine.suspendClockForEcho() },
+            onResumeClock = { container.recordingEngine.resumeClockAfterEcho() }
+        )
+    }
 
     private val quickSaveHandler by lazy {
         QuickSaveRecordingHandler(
@@ -203,6 +254,38 @@ class FloatingOverlayService : Service() {
             },
             onClearRecordingBuffers = {
                 container.recordingEngine.completeSavedSession()
+            },
+            onAutoCreateFloatingButton = { savedId, savedMacro ->
+                if (!currentSettings.autoCreateButtonOnQuickSave) {
+                    false
+                } else {
+                    val (screenW, screenH) = getScreenDimensions()
+                    val btnSizePx = dpToPx(currentSettings.defaultButtonSizeDp.coerceIn(48, 88))
+                    val dockRect = getUnifiedDockScreenRect()?.let {
+                        ScreenBox(it.left, it.top, it.right, it.bottom)
+                    }
+                    withContext(Dispatchers.IO) {
+                        val existing = container.macroRepository.getAllFloatingButtonsOnce()
+                        val planned = AutoButtonPlacementPlanner.buildAutoButtonForMacro(
+                            macro = savedMacro.copy(id = savedId),
+                            existingButtons = existing,
+                            settings = currentSettings,
+                            screenWidthPx = screenW,
+                            screenHeightPx = screenH,
+                            buttonSizePx = btnSizePx,
+                            dockBox = dockRect,
+                            safeMarginPx = dpToPx(12),
+                            topSafeInsetPx = dpToPx(56),
+                            bottomSafeInsetPx = dpToPx(72),
+                            buttonGapPx = dpToPx(12)
+                        )
+                        if (planned != null) {
+                            container.macroRepository.saveFloatingButton(planned) > 0L
+                        } else {
+                            false
+                        }
+                    }
+                }
             }
         )
     }
@@ -213,12 +296,25 @@ class FloatingOverlayService : Service() {
         createNotificationChannel()
         AccessibilityServiceBridge.registerEmergencyStopListener {
             serviceScope.launch {
+                cancelAllActiveHoldTriggers()
                 if (dockState == DockState.DOCK_RECORDING) {
                     container.recordingEngine.pauseRecording()
                     updateRecordingCaptureLayer()
                 }
             }
         }
+        AccessibilityServiceBridge.registerVolumeUpHoldListeners(
+            onStart = {
+                serviceScope.launch {
+                    startVolumeUpHoldPlayback()
+                }
+            },
+            onStop = {
+                serviceScope.launch {
+                    stopVolumeUpHoldPlayback()
+                }
+            }
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -335,8 +431,14 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        autoHideController.cancelAll()
+        liveEchoSessionJob?.cancel()
+        liveEchoSessionJob = null
+        container.recordingEngine.setOnGestureClusterCompleted(null)
+        cancelAllActiveHoldTriggers()
         container.playbackEngine.stopAll()
         AccessibilityServiceBridge.registerEmergencyStopListener(null)
+        AccessibilityServiceBridge.registerVolumeUpHoldListeners(null, null)
         AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
         AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
         teardownAllOverlayViews()
@@ -394,6 +496,9 @@ class FloatingOverlayService : Service() {
 
                 syncFloatingButtons(buttons)
                 refreshDockActiveMacroAndControls()
+                if (prevSettings.dockAutoHideDelaySec != settings.dockAutoHideDelaySec) {
+                    syncAutoHideConditions()
+                }
                 if (dockState == DockState.DOCK_DRAWER_OPEN ||
                     prevSettings.defaultPlaybackSpeed != settings.defaultPlaybackSpeed ||
                     prevSettings.turboZeroGapEnabled != settings.turboZeroGapEnabled ||
@@ -422,7 +527,7 @@ class FloatingOverlayService : Service() {
                     is PlaybackState.Interrupted -> {
                         Toast.makeText(
                             this@FloatingOverlayService,
-                            "Macro interrupted by touch or system event.",
+                            state.reason,
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -435,7 +540,9 @@ class FloatingOverlayService : Service() {
             var wasConnected = AccessibilityServiceBridge.isConnected.value
             AccessibilityServiceBridge.isConnected.collect { connected ->
                 if (wasConnected && !connected) {
+                    cancelAllActiveHoldTriggers()
                     if (dockState == DockState.DOCK_RECORDING &&
+                        !isDirectPassiveRecording &&
                         recMode == RecordingMode.ACCESSIBILITY_MOTION &&
                         container.recordingEngine.state.value.status == RecordingStatus.RECORDING
                     ) {
@@ -447,7 +554,9 @@ class FloatingOverlayService : Service() {
                             Toast.LENGTH_SHORT
                         ).show()
                     }
-                    if (container.playbackEngine.state.value is PlaybackState.Playing) {
+                    if (container.playbackEngine.state.value is PlaybackState.Playing &&
+                        container.playbackRouter.activeBackend() != ActivePlaybackBackend.DIRECT_INJECTION
+                    ) {
                         container.playbackEngine.stopAll()
                         Toast.makeText(
                             this@FloatingOverlayService,
@@ -459,9 +568,41 @@ class FloatingOverlayService : Service() {
                 wasConnected = connected
             }
         }
+
+        directStatusObserverJob?.cancel()
+        directStatusObserverJob = serviceScope.launch {
+            var wasDirectActive = container.directCoordinator.engineStatus.value.isActive
+            container.directCoordinator.engineStatus.collect { directStatus ->
+                updateDirectStatusPill(directStatus)
+                if (wasDirectActive && !directStatus.isActive) {
+                    if (isDirectPassiveRecording && dockState == DockState.DOCK_RECORDING) {
+                        val preservedCount = container.recordingRouter.handleDirectDisconnectDuringRecording(
+                            container.recordingEngine
+                        )
+                        isDirectPassiveRecording = false
+                        isDirectCaptureStreaming = false
+                        lastCaptureLayerActive = false
+                        updateRecordingCaptureLayer()
+                        Toast.makeText(
+                            this@FloatingOverlayService,
+                            "Direct Mode disconnected — paused ($preservedCount gestures preserved). Tap ● to continue in standard mode.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                wasDirectActive = directStatus.isActive
+            }
+        }
     }
 
     private fun stopAllOverlaysAndShutdown() {
+        autoHideController.cancelAll()
+        liveEchoSessionJob?.cancel()
+        liveEchoSessionJob = null
+        stopDirectPassiveCaptureAsync()
+        isDirectPassiveRecording = false
+        container.recordingEngine.setOnGestureClusterCompleted(null)
+        cancelAllActiveHoldTriggers()
         container.playbackEngine.stopAll()
         AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
         AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
@@ -473,6 +614,14 @@ class FloatingOverlayService : Service() {
     }
 
     private fun teardownAllOverlayViews() {
+        autoHideController.cancelAll()
+        liveEchoSessionJob?.cancel()
+        liveEchoSessionJob = null
+        stopDirectPassiveCaptureAsync()
+        isDirectPassiveRecording = false
+        container.recordingEngine.setOnGestureClusterCompleted(null)
+        cancelAllActiveHoldTriggers()
+
         dataObserverJob?.cancel()
         dataObserverJob = null
         playbackObserverJob?.cancel()
@@ -483,12 +632,23 @@ class FloatingOverlayService : Service() {
         recStateObserverJob = null
         a11yDisconnectObserverJob?.cancel()
         a11yDisconnectObserverJob = null
+        directStatusObserverJob?.cancel()
+        directStatusObserverJob = null
+        directCaptureControlJob?.cancel()
+        directCaptureControlJob = null
 
         touchPadView?.let { safeRemoveView(it) }
         touchPadView = null
+        touchPadParams = null
 
-        floatingButtonViews.values.forEach { safeRemoveView(it.view) }
+        floatingButtonViews.values.forEach {
+            it.touchController.onExternalCancel()
+            safeRemoveView(it.view)
+        }
         floatingButtonViews.clear()
+
+        dockPlayHoldController?.onExternalCancel()
+        dockPlayHoldController = null
 
         dockRootContainer?.let { safeRemoveView(it) }
         dockRootContainer = null
@@ -504,6 +664,7 @@ class FloatingOverlayService : Service() {
         idleMacroChipChevron = null
         idleRecordBtn = null
         idleButtonsToggleBtn = null
+        idleDirectPill = null
         drawerContainer = null
         drawerSpeedRow = null
         drawerTurboChip = null
@@ -643,9 +804,43 @@ class FloatingOverlayService : Service() {
             icon = DockIconType.PLAY,
             bgColor = COLOR_ELECTRIC_PURPLE,
             iconColor = COLOR_TEXT_PRIMARY,
-            contentDesc = "Play or stop active macro"
+            contentDesc = "Play or hold to repeat active macro"
         ) {
-            onDockPlayOrStopClicked()
+            // Handled by dockPlayHoldController touch listener below
+        }
+        val playHoldController = HoldTriggerTouchController(
+            scope = serviceScope,
+            isDraggable = false,
+            touchSlopPx = dpToPx(8),
+            holdStartDelayMs = 0L,
+            isHoldModeEnabled = { isDockPlayInHoldMode() },
+            onTap = {
+                autoHideController.onUserInteraction()
+                onDockPlayOrStopClicked()
+            },
+            onHoldStart = {
+                isDockPlayHoldActive = true
+                syncAutoHideConditions()
+                startDockHoldPlayback(fromScreenTouchHold = true)
+            },
+            onHoldStop = {
+                isDockPlayHoldActive = false
+                container.playbackEngine.stopAll()
+                syncAutoHideConditions()
+            },
+            onVisualHoldChanged = { holding ->
+                updateDockPlayHoldVisual(holding)
+            }
+        )
+        dockPlayHoldController = playHoldController
+        playBtn.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> playHoldController.onActionDown(event.rawX, event.rawY)
+                MotionEvent.ACTION_MOVE -> playHoldController.onActionMove(event.rawX, event.rawY)
+                MotionEvent.ACTION_UP -> playHoldController.onActionUp()
+                MotionEvent.ACTION_CANCEL -> playHoldController.onActionCancel()
+            }
+            true
         }
         idlePlayBtn = playBtn
 
@@ -716,9 +911,9 @@ class FloatingOverlayService : Service() {
             iconColor = COLOR_BRIGHT_PURPLE,
             contentDesc = "Toggle floating trigger buttons"
         ) {
+            autoHideController.onUserInteraction()
             areMacroButtonsVisible = !areMacroButtonsVisible
-            val vis = if (areMacroButtonsVisible) View.VISIBLE else View.GONE
-            floatingButtonViews.values.forEach { it.view.visibility = vis }
+            applyFloatingButtonsVisibility()
             refreshButtonsToggleIcon()
             Toast.makeText(
                 this,
@@ -728,18 +923,95 @@ class FloatingOverlayService : Service() {
         }
         idleButtonsToggleBtn = btnsToggle
 
+        val directPill = TextView(this).apply {
+            text = "STD"
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            isClickable = true
+            contentDescription = "Direct Mode status — open Activation Center"
+            background = roundedDrawable(
+                fillColor = COLOR_SURFACE_SECONDARY,
+                strokeColor = COLOR_SURFACE_DIVIDER,
+                strokeWidthPx = dpToPx(1f),
+                cornerRadiusPx = dpToPx(12f).toFloat()
+            )
+            setPadding(dpToPx(7), dpToPx(4), dpToPx(7), dpToPx(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dpToPx(26)
+            ).apply {
+                marginStart = dpToPx(5)
+            }
+            visibility = if (BuildConfig.DIRECT_MODE_ENABLED) View.VISIBLE else View.GONE
+            setOnClickListener {
+                autoHideController.onUserInteraction()
+                openActivationCenterFromDock()
+            }
+        }
+        idleDirectPill = directPill
+        updateDirectStatusPill(container.directCoordinator.engineStatus.value)
+
         row.addView(grip)
         row.addView(hideBtn)
         row.addView(spacer(dpToPx(5)))
         row.addView(playBtn)
         row.addView(chip)
         row.addView(recBtn)
+        if (BuildConfig.DIRECT_MODE_ENABLED) {
+            row.addView(directPill)
+        }
         row.addView(spacer(dpToPx(5)))
         row.addView(btnsToggle)
 
         // Attach drag on grip after dockParams exists via post-binding or direct wrapper
         grip.setOnTouchListener(createDockDragListener(rootForDrag))
         return row
+    }
+
+    private fun updateDirectStatusPill(status: DirectEngineStatus) {
+        val pill = idleDirectPill ?: return
+        when (status.state) {
+            DirectConnectionState.ACTIVE -> {
+                pill.text = "DIRECT"
+                pill.setTextColor(COLOR_STATUS_SUCCESS)
+                pill.background = roundedDrawable(
+                    fillColor = Color.argb(38, 34, 197, 94),
+                    strokeColor = COLOR_STATUS_SUCCESS,
+                    strokeWidthPx = dpToPx(1f),
+                    cornerRadiusPx = dpToPx(12f).toFloat()
+                )
+            }
+            DirectConnectionState.FALLBACK_DISCONNECTED -> {
+                pill.text = "FALLBK"
+                pill.setTextColor(COLOR_STATUS_WARNING)
+                pill.background = roundedDrawable(
+                    fillColor = Color.argb(34, 245, 158, 11),
+                    strokeColor = COLOR_STATUS_WARNING,
+                    strokeWidthPx = dpToPx(1f),
+                    cornerRadiusPx = dpToPx(12f).toFloat()
+                )
+            }
+            else -> {
+                pill.text = "STD"
+                pill.setTextColor(COLOR_TEXT_MUTED)
+                pill.background = roundedDrawable(
+                    fillColor = COLOR_SURFACE_SECONDARY,
+                    strokeColor = COLOR_SURFACE_DIVIDER,
+                    strokeWidthPx = dpToPx(1f),
+                    cornerRadiusPx = dpToPx(12f).toFloat()
+                )
+            }
+        }
+    }
+
+    private fun openActivationCenterFromDock() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(MainActivity.EXTRA_OPEN_ACTIVATION_CENTER, true)
+        }
+        runCatching { startActivity(intent) }
     }
 
     private fun buildRecordingBarRow(rootForDrag: View): LinearLayout {
@@ -791,11 +1063,24 @@ class FloatingOverlayService : Service() {
             setPadding(dpToPx(9), dpToPx(6), dpToPx(9), dpToPx(6))
             minHeight = dpToPx(34)
             setOnClickListener {
-                if (recMode == RecordingMode.OVERLAY_CAPTURE) {
+                if (isDirectPassiveRecording) {
+                    if (container.recordingEngine.state.value.status == RecordingStatus.RECORDING) {
+                        container.recordingEngine.pauseRecording()
+                    } else {
+                        val (w, h) = getScreenDimensions()
+                        container.recordingEngine.startRecording(w, h, resources.configuration.orientation)
+                    }
+                } else if (recMode == RecordingMode.OVERLAY_CAPTURE) {
                     container.recordingEngine.togglePassthrough()
                 } else {
-                    container.recordingEngine.pauseRecording()
+                    if (container.recordingEngine.state.value.status == RecordingStatus.RECORDING) {
+                        container.recordingEngine.pauseRecording()
+                    } else {
+                        val (w, h) = getScreenDimensions()
+                        container.recordingEngine.startRecording(w, h, resources.configuration.orientation)
+                    }
                 }
+                updateRecordingCaptureLayer()
             }
         }
         recPassthroughBtn = passBtn
@@ -889,10 +1174,11 @@ class FloatingOverlayService : Service() {
         drawerTurboChip = turboChip
 
         val loopChip = makePillChip("1x ONCE", false) {
-            val nextMode = if (currentSettings.defaultRepeatMode == RepeatMode.INFINITE) {
-                RepeatMode.ONCE
-            } else {
-                RepeatMode.INFINITE
+            val nextMode = when (currentSettings.defaultRepeatMode) {
+                RepeatMode.ONCE -> RepeatMode.INFINITE
+                RepeatMode.INFINITE -> RepeatMode.HOLD_TO_REPEAT
+                RepeatMode.HOLD_TO_REPEAT -> RepeatMode.ONCE
+                RepeatMode.COUNT -> RepeatMode.INFINITE
             }
             currentSettings = currentSettings.copy(defaultRepeatMode = nextMode)
             refreshDrawerContents()
@@ -1035,7 +1321,9 @@ class FloatingOverlayService : Service() {
 
         updateDockCardBorder()
         applyDockWindowPositionForState(newState)
+        applyFloatingButtonsVisibility()
         refreshDockActiveMacroAndControls()
+        syncAutoHideConditions()
     }
 
     private fun snapAndHideToEdge() {
@@ -1131,7 +1419,12 @@ class FloatingOverlayService : Service() {
         val activeMacro = activeMacroId?.let { cachedMacrosById[it] }
         val speedText = formatSpeedLabel(currentSettings.defaultPlaybackSpeed)
         val turboBadge = if (currentSettings.turboZeroGapEnabled) "⚡" else ""
-        val loopBadge = if (currentSettings.defaultRepeatMode == RepeatMode.INFINITE) "∞" else ""
+        val loopBadge = when (currentSettings.defaultRepeatMode) {
+            RepeatMode.INFINITE -> "∞"
+            RepeatMode.HOLD_TO_REPEAT -> "✋"
+            RepeatMode.COUNT -> "×${currentSettings.defaultRepeatCount}"
+            RepeatMode.ONCE -> ""
+        }
         val shortName = activeMacro?.name?.take(8) ?: "Macros"
         idleMacroChipLabel?.text = "$shortName · $speedText$turboBadge$loopBadge"
         refreshButtonsToggleIcon()
@@ -1183,11 +1476,26 @@ class FloatingOverlayService : Service() {
             stylePillChip(this, enabled, accentColor = COLOR_ELECTRIC_PURPLE)
         }
 
-        // Loop chip
+        // Repeat / Hold mode chip
         drawerLoopChip?.apply {
-            val infinite = currentSettings.defaultRepeatMode == RepeatMode.INFINITE
-            text = if (infinite) "∞ LOOP ON" else "1x ONCE"
-            stylePillChip(this, infinite, accentColor = COLOR_BRIGHT_PURPLE)
+            when (currentSettings.defaultRepeatMode) {
+                RepeatMode.INFINITE -> {
+                    text = "∞ LOOP ON"
+                    stylePillChip(this, true, accentColor = COLOR_BRIGHT_PURPLE)
+                }
+                RepeatMode.HOLD_TO_REPEAT -> {
+                    text = "✋ HOLD"
+                    stylePillChip(this, true, accentColor = COLOR_ELECTRIC_PURPLE)
+                }
+                RepeatMode.COUNT -> {
+                    text = "${currentSettings.defaultRepeatCount}x REPEAT"
+                    stylePillChip(this, true, accentColor = COLOR_BRIGHT_PURPLE)
+                }
+                RepeatMode.ONCE -> {
+                    text = "1x ONCE"
+                    stylePillChip(this, false, accentColor = COLOR_BRIGHT_PURPLE)
+                }
+            }
         }
 
         // Saved macros list (capped to 4 visible rows via ScrollView height)
@@ -1324,8 +1632,23 @@ class FloatingOverlayService : Service() {
     // -------------------------------------------------------------------------
 
     private fun enterRecordingMode(requestedMode: RecordingMode) {
+        cancelAllActiveHoldTriggers()
         container.playbackEngine.stopAll()
+        stopDirectPassiveCaptureAsync()
         isSavingRecording = false
+        hasShownEchoA11yNotice = false
+        lastCaptureLayerMode = null
+        lastCaptureLayerActive = null
+        liveEchoSessionJob?.cancel()
+        liveEchoSessionJob = null
+
+        val routeDecision = container.recordingRouter.resolvePipeline(
+            preferredMode = requestedMode,
+            preferDirectMode = currentSettings.preferDirectMode,
+            apiLevel = Build.VERSION.SDK_INT,
+            accessibilityConnected = AccessibilityServiceBridge.isConnected.value
+        )
+        isDirectPassiveRecording = routeDecision.pipeline == ActiveRecordingPipeline.DIRECT_PASSIVE
 
         val effectiveMode = if (
             requestedMode == RecordingMode.ACCESSIBILITY_MOTION &&
@@ -1346,18 +1669,100 @@ class FloatingOverlayService : Service() {
             orientation = resources.configuration.orientation
         )
 
-        transitionDockState(DockState.DOCK_RECORDING)
-        startAsForeground(isRecording = true)
+        if (isDirectPassiveRecording) {
+            // Direct Mode passive capture: reads raw touchscreen events without blocking game touch
+            // and NEVER invokes LiveTouchEchoCoordinator or Accessibility motion interception.
+            container.recordingEngine.setOnGestureClusterCompleted(null)
+            AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
+            AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
+        } else if (effectiveMode == RecordingMode.OVERLAY_CAPTURE) {
+            // Android 10-13 (and optional Android 14+) Overlay Touch Pad pipeline:
+            // Dedicated parent job for this recording session's FIFO echo queue.
+            liveEchoSessionJob = SupervisorJob(serviceScope.coroutineContext[Job])
+            AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
 
-        // Register unified dock screen bounds so Android 14+ motion interception never blocks dock buttons
-        AccessibilityServiceBridge.registerToolbarInterceptHandler(
-            boundsProvider = { getUnifiedDockScreenRect() },
-            onToolbarTap = { rawX, rawY ->
-                serviceScope.launch {
-                    handleDockTapDuringApi34Capture(rawX, rawY)
+            container.recordingEngine.setOnGestureClusterCompleted { clusterStrokes ->
+                if (isDirectPassiveRecording || recMode != RecordingMode.OVERLAY_CAPTURE) return@setOnGestureClusterCompleted
+                if (dockState != DockState.DOCK_RECORDING || isSavingRecording) return@setOnGestureClusterCompleted
+                if (!currentSettings.liveTouchEchoEnabled) return@setOnGestureClusterCompleted
+
+                val echoParent = liveEchoSessionJob?.takeIf { it.isActive }
+                    ?: SupervisorJob(serviceScope.coroutineContext[Job]).also { liveEchoSessionJob = it }
+                val (w, h) = getScreenDimensions()
+                // Post onto non-immediate Dispatchers.Main so TouchTrailOverlayView.onTouchEvent(ACTION_UP)
+                // finishes returning to ViewRootImpl BEFORE WindowManager.updateViewLayout() suspends the pad.
+                serviceScope.launch(echoParent + Dispatchers.Main) {
+                    val outcome = liveTouchEchoCoordinator.echoClusterSerialized(
+                        strokes = clusterStrokes,
+                        screenWidth = w,
+                        screenHeight = h,
+                        echoEnabled = currentSettings.liveTouchEchoEnabled
+                    )
+                    when (outcome) {
+                        LiveEchoOutcome.Echoed,
+                        LiveEchoOutcome.SkippedDisabled,
+                        LiveEchoOutcome.SkippedEmpty -> Unit
+
+                        LiveEchoOutcome.SkippedDisconnected -> {
+                            if (!hasShownEchoA11yNotice) {
+                                hasShownEchoA11yNotice = true
+                                Toast.makeText(
+                                    this@FloatingOverlayService,
+                                    "Enable Accessibility Service for Live Touch Echo into games (gestures still saved).",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+
+                        LiveEchoOutcome.SkippedAlreadyEchoing -> {
+                            Log.w(TAG, "Live Touch Echo skipped overlapping request")
+                        }
+
+                        is LiveEchoOutcome.OverlayUpdateFailed -> {
+                            Log.e(TAG, "[${outcome.gestureId}] Echo failed updating overlay: ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.RejectedBySystem -> {
+                            Log.w(TAG, "[${outcome.gestureId}] Echo rejected by dispatchGesture(): ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.Cancelled -> {
+                            Log.w(TAG, "[${outcome.gestureId}] Echo cancelled: ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.TimedOut -> {
+                            Log.e(TAG, "[${outcome.gestureId}] Echo callback timed out: ${outcome.reason}")
+                        }
+
+                        is LiveEchoOutcome.DispatchFailed -> {
+                            Log.e(TAG, "[${outcome.gestureId}] Echo dispatch failed: ${outcome.reason}")
+                        }
+                    }
                 }
             }
-        )
+        } else {
+            // Android 14+ Accessibility Motion Capture pipeline:
+            // Strictly isolated — NEVER invoke LiveTouchEchoCoordinator in this mode.
+            container.recordingEngine.setOnGestureClusterCompleted(null)
+            // Register unified dock screen bounds so Android 14+ motion interception never blocks dock buttons
+            AccessibilityServiceBridge.registerToolbarInterceptHandler(
+                boundsProvider = { getUnifiedDockScreenRect() },
+                onToolbarTap = { rawX, rawY ->
+                    serviceScope.launch {
+                        handleDockTapDuringApi34Capture(rawX, rawY)
+                    }
+                }
+            )
+            if (AccessibilityServiceBridge.isTouchExplorationActive()) {
+                Log.w(
+                    TAG,
+                    "System Touch Exploration is active — Android 14+ will NOT deliver SOURCE_TOUCHSCREEN to onMotionEvent()."
+                )
+            }
+        }
+
+        transitionDockState(DockState.DOCK_RECORDING)
+        startAsForeground(isRecording = true)
 
         recStateObserverJob?.cancel()
         recStateObserverJob = serviceScope.launch {
@@ -1377,14 +1782,31 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        Toast.makeText(
-            this,
-            "Tap ● to start capturing gestures, then ✓ to quick-save.",
-            Toast.LENGTH_SHORT
-        ).show()
+        val recHint = when {
+            isDirectPassiveRecording ->
+                "Direct Passive Capture ready — tap ● and play normally without touch interception."
+            effectiveMode == RecordingMode.ACCESSIBILITY_MOTION &&
+                AccessibilityServiceBridge.isTouchExplorationActive() ->
+                "Touch Exploration (e.g. TalkBack) is ON — disable it or use Overlay Touch Pad to capture touches."
+            effectiveMode == RecordingMode.ACCESSIBILITY_MOTION ->
+                "Android 14+ Motion Capture ready — tap ● to capture (touches are intercepted while active; tap CAP34 to pause)."
+            currentSettings.liveTouchEchoEnabled && AccessibilityServiceBridge.isConnected.value ->
+                "Tap ● to record with Live Echo (~50ms echo into game), then ✓ to quick-save."
+            else ->
+                "Tap ● to record gestures (tap GAME to interact freely), then ✓ to quick-save."
+        }
+        Toast.makeText(this, recHint, Toast.LENGTH_SHORT).show()
     }
 
     private fun exitRecordingMode(cancelSession: Boolean) {
+        liveEchoSessionJob?.cancel()
+        liveEchoSessionJob = null
+        stopDirectPassiveCaptureAsync()
+        isDirectPassiveRecording = false
+        lastCaptureLayerMode = null
+        lastCaptureLayerActive = null
+        container.recordingEngine.setOnGestureClusterCompleted(null)
+        container.recordingEngine.resumeClockAfterEcho()
         AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
         AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
 
@@ -1395,6 +1817,7 @@ class FloatingOverlayService : Service() {
 
         touchPadView?.let { safeRemoveView(it) }
         touchPadView = null
+        touchPadParams = null
 
         if (cancelSession) {
             container.recordingEngine.cancelSession()
@@ -1413,20 +1836,30 @@ class FloatingOverlayService : Service() {
         if (isSavingRecording) return
         val currentStatus = container.recordingEngine.state.value.status
         if (currentStatus == RecordingStatus.RECORDING) {
+            liveEchoSessionJob?.cancel()
+            liveEchoSessionJob = null
             container.recordingEngine.pauseRecording()
         } else {
             val (w, h) = getScreenDimensions()
             container.recordingEngine.startRecording(w, h, resources.configuration.orientation)
         }
+        updateRecordingCaptureLayer()
     }
 
     private fun onRecQuickSaveClicked() {
         if (isSavingRecording) return
         isSavingRecording = true
+        lastCaptureLayerMode = null
+        lastCaptureLayerActive = null
+        liveEchoSessionJob?.cancel()
+        liveEchoSessionJob = null
+        stopDirectPassiveCaptureAsync()
+        isDirectPassiveRecording = false
         AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
         // Temporarily remove touch pad while saving so taps aren't captured mid-save
         touchPadView?.let { safeRemoveView(it) }
         touchPadView = null
+        touchPadParams = null
 
         val nextNumber = cachedMacros.size + 1
         val autoName = "Macro $nextNumber"
@@ -1441,13 +1874,17 @@ class FloatingOverlayService : Service() {
             isSavingRecording = false
             when (result) {
                 is QuickSaveResult.Saved -> {
+                    if (result.autoButtonCreated) {
+                        areMacroButtonsVisible = true
+                    }
                     exitRecordingMode(cancelSession = false)
                     refreshDockActiveMacroAndControls()
-                    Toast.makeText(
-                        this@FloatingOverlayService,
-                        "Saved '${result.macro.name}' (${result.macro.strokes.size} actions) — ready to play!",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    val msg = if (result.autoButtonCreated) {
+                        "Saved '${result.macro.name}' + added floating button!"
+                    } else {
+                        "Saved '${result.macro.name}' (${result.macro.strokes.size} actions) — ready to play!"
+                    }
+                    Toast.makeText(this@FloatingOverlayService, msg, Toast.LENGTH_SHORT).show()
                 }
 
                 QuickSaveResult.EmptyRecording -> {
@@ -1496,12 +1933,21 @@ class FloatingOverlayService : Service() {
             }
         }
 
+        val liveEchoActive = currentSettings.liveTouchEchoEnabled && AccessibilityServiceBridge.isConnected.value
         recPassthroughBtn?.apply {
-            if (recMode == RecordingMode.ACCESSIBILITY_MOTION) {
-                text = if (status == RecordingStatus.RECORDING) "CAP34" else "PASS"
-                setTextColor(if (status == RecordingStatus.RECORDING) COLOR_STATUS_SUCCESS else COLOR_TEXT_SECONDARY)
+            if (isDirectPassiveRecording) {
+                text = if (status == RecordingStatus.RECORDING) "DIRECT" else "PAUSED"
+                setTextColor(if (status == RecordingStatus.RECORDING) COLOR_STATUS_SUCCESS else COLOR_STATUS_WARNING)
+            } else if (recMode == RecordingMode.ACCESSIBILITY_MOTION) {
+                // Android 14+ Motion Capture is strictly independent from Live Touch Echo
+                text = if (status == RecordingStatus.RECORDING) "CAP34" else "GAME"
+                setTextColor(if (status == RecordingStatus.RECORDING) COLOR_STATUS_SUCCESS else COLOR_BRIGHT_PURPLE)
             } else {
-                text = if (isPassthrough) "GAME" else "PAD"
+                text = when {
+                    isPassthrough -> "GAME"
+                    liveEchoActive -> "ECHO"
+                    else -> "PAD"
+                }
                 setTextColor(if (isPassthrough) COLOR_BRIGHT_PURPLE else COLOR_STATUS_SUCCESS)
             }
         }
@@ -1516,11 +1962,86 @@ class FloatingOverlayService : Service() {
             state.status == RecordingStatus.RECORDING &&
             !state.isPassthrough
 
+        if (isDirectPassiveRecording) {
+            // Direct Mode passive capture uses no blocking overlay and no Accessibility interception
+            touchPadView?.let { safeRemoveView(it) }
+            touchPadView = null
+            touchPadParams = null
+            AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
+
+            if (shouldCapture && !isDirectCaptureStreaming) {
+                isDirectCaptureStreaming = true
+                val (w, h) = getScreenDimensions()
+                val rotation = currentDisplayRotation()
+                directCaptureControlJob?.cancel()
+                directCaptureControlJob = serviceScope.launch {
+                    val startResult = container.directCoordinator.directEngine.startCapture(
+                        displayWidth = w,
+                        displayHeight = h,
+                        displayRotation = rotation,
+                        onFrame = { frame ->
+                            // Ignore touches directly on top of the floating dock itself
+                            val dockRect = getUnifiedDockScreenRect()
+                            val firstPt = frame.pointers.firstOrNull()
+                            val onDock = firstPt != null &&
+                                dockRect?.contains(firstPt.x.toInt(), firstPt.y.toInt()) == true &&
+                                frame.actionMasked == MotionEvent.ACTION_DOWN
+                            if (!onDock && isDirectPassiveRecording) {
+                                serviceScope.launch(Dispatchers.Main.immediate) {
+                                    container.recordingRouter.forwardDirectFrame(container.recordingEngine, frame)
+                                }
+                            }
+                        },
+                        onDisconnected = { reason ->
+                            Log.w(TAG, "Direct passive capture disconnected: $reason")
+                        }
+                    )
+                    if (startResult.isFailure) {
+                        isDirectCaptureStreaming = false
+                        isDirectPassiveRecording = false
+                        container.recordingEngine.pauseRecording()
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
+                                this@FloatingOverlayService,
+                                "Direct passive capture unavailable on this device — fell back to standard recording.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            updateRecordingCaptureLayer()
+                        }
+                    }
+                }
+            } else if (!shouldCapture && isDirectCaptureStreaming) {
+                stopDirectPassiveCaptureAsync()
+            }
+            lastCaptureLayerMode = recMode
+            lastCaptureLayerActive = shouldCapture
+            return
+        }
+
+        // Never fight an active Live Touch Echo suspension window
+        if (liveTouchEchoCoordinator.isEchoing) return
+
+        // Avoid redundant setServiceInfo() / WindowManager calls on 100ms timer ticks and trail updates.
+        // Repeated setServiceInfo() calls on Android 14 reset AccessibilityInputFilter mid-gesture!
+        val padAttachedMatches = if (recMode == RecordingMode.OVERLAY_CAPTURE) {
+            (touchPadView != null) == shouldCapture
+        } else {
+            touchPadView == null && AccessibilityServiceBridge.isMotionCaptureActive.value == shouldCapture
+        }
+        if (lastCaptureLayerMode == recMode && lastCaptureLayerActive == shouldCapture && padAttachedMatches) {
+            return
+        }
+
+        lastCaptureLayerMode = recMode
+        lastCaptureLayerActive = shouldCapture
+
         if (recMode == RecordingMode.ACCESSIBILITY_MOTION) {
             touchPadView?.let { safeRemoveView(it) }
             touchPadView = null
+            touchPadParams = null
             val active = AccessibilityServiceBridge.setTouchscreenMotionCapture(shouldCapture)
             if (shouldCapture && !active) {
+                lastCaptureLayerActive = false
                 container.recordingEngine.pauseRecording()
                 Toast.makeText(
                     this,
@@ -1532,11 +2053,160 @@ class FloatingOverlayService : Service() {
             AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
             if (shouldCapture) {
                 attachTouchCapturePadIfNeeded()
+                setTouchPadTouchable(true)
             } else {
                 touchPadView?.let { safeRemoveView(it) }
                 touchPadView = null
+                touchPadParams = null
             }
         }
+    }
+
+    private fun stopDirectPassiveCaptureAsync() {
+        if (!isDirectCaptureStreaming) return
+        isDirectCaptureStreaming = false
+        directCaptureControlJob?.cancel()
+        directCaptureControlJob = serviceScope.launch(Dispatchers.IO) {
+            runCatching { container.directCoordinator.directEngine.stopCapture() }
+        }
+    }
+
+    private fun currentDisplayRotation(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+    }
+
+    private suspend fun suspendCaptureForEcho(): OverlaySuspendResult =
+        withContext(Dispatchers.Main.immediate) {
+            // Defense-in-depth: Android 14+ Accessibility Motion Capture MUST NEVER invoke echo
+            if (recMode == RecordingMode.ACCESSIBILITY_MOTION) {
+                return@withContext OverlaySuspendResult.Failed(
+                    "Live Touch Echo is not used in Android 14+ Accessibility Motion Capture mode."
+                )
+            }
+
+            val pad = touchPadView
+                ?: return@withContext OverlaySuspendResult.Failed("Touch capture overlay view is null.")
+            val params = touchPadParams
+                ?: return@withContext OverlaySuspendResult.Failed("Touch capture overlay LayoutParams are null.")
+            if (!pad.isAttachedToWindow) {
+                return@withContext OverlaySuspendResult.Failed("Touch capture overlay is not attached to WindowManager.")
+            }
+
+            val previousFlags = params.flags
+            val previousAlpha = params.alpha
+            val previousVisibility = pad.visibility
+
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            // Android 12 (API 31) blocks untrusted touches passing through opaque/visible overlays.
+            // Setting alpha = 0f and View.INVISIBLE alongside FLAG_NOT_TOUCHABLE guarantees the
+            // SurfaceFlinger layer cannot trigger untrusted-touch occlusion during echo dispatch.
+            params.alpha = 0f
+            pad.visibility = View.INVISIBLE
+
+            val updated = try {
+                windowManager.updateViewLayout(pad, params)
+                true
+            } catch (e: Exception) {
+                params.flags = previousFlags
+                params.alpha = previousAlpha
+                pad.visibility = previousVisibility
+                Log.e(TAG, "Failed to apply FLAG_NOT_TOUCHABLE on touchPadView before echo", e)
+                return@withContext OverlaySuspendResult.Failed(
+                    "WindowManager.updateViewLayout failed: ${e.message ?: e::class.java.simpleName}"
+                )
+            }
+
+            if (!updated || !pad.isAttachedToWindow) {
+                return@withContext OverlaySuspendResult.Failed("Touch capture overlay detached during layout update.")
+            }
+
+            val flagsAfterUpdate = (pad.layoutParams as? WindowManager.LayoutParams)?.flags ?: 0
+            if ((flagsAfterUpdate and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                return@withContext OverlaySuspendResult.Failed("FLAG_NOT_TOUCHABLE was not reflected on touchPadView.")
+            }
+
+            // Wait for 2 Choreographer VSync frames so ViewRootImpl.performTraversals() ->
+            // relayoutWindow() -> SurfaceFlinger -> InputFlinger commits the non-touchable window
+            // before AccessibilityService.dispatchGesture() injects touch events.
+            awaitChoreographerFrames(2)
+
+            if (pad !== touchPadView || !pad.isAttachedToWindow) {
+                return@withContext OverlaySuspendResult.Failed("Touch capture overlay detached before frame commit.")
+            }
+            val flagsAfterCommit = (pad.layoutParams as? WindowManager.LayoutParams)?.flags ?: 0
+            if ((flagsAfterCommit and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                return@withContext OverlaySuspendResult.Failed("FLAG_NOT_TOUCHABLE was cleared before echo dispatch.")
+            }
+
+            OverlaySuspendResult.Confirmed
+        }
+
+    private suspend fun restoreCaptureAfterEcho() = withContext(Dispatchers.Main.immediate) {
+        if (recMode == RecordingMode.ACCESSIBILITY_MOTION) {
+            return@withContext
+        }
+
+        val recState = container.recordingEngine.state.value
+        val shouldKeepCapturing = dockState == DockState.DOCK_RECORDING &&
+            !isSavingRecording &&
+            recState.status == RecordingStatus.RECORDING &&
+            !recState.isPassthrough
+
+        val pad = touchPadView ?: return@withContext
+        if (shouldKeepCapturing) {
+            setTouchPadTouchable(true)
+        } else {
+            // User switched to GAME passthrough, paused, or saved during the echo: remove pad cleanly
+            safeRemoveView(pad)
+            touchPadView = null
+            touchPadParams = null
+            lastCaptureLayerActive = false
+        }
+    }
+
+    private suspend fun awaitChoreographerFrames(frameCount: Int) {
+        repeat(frameCount.coerceAtLeast(1)) {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val choreographer = Choreographer.getInstance()
+                val callback = Choreographer.FrameCallback {
+                    if (cont.isActive) {
+                        cont.resume(Unit)
+                    }
+                }
+                cont.invokeOnCancellation {
+                    choreographer.removeFrameCallback(callback)
+                }
+                choreographer.postFrameCallback(callback)
+            }
+        }
+    }
+
+    private fun setTouchPadTouchable(touchable: Boolean): Boolean {
+        val pad = touchPadView ?: return false
+        val params = touchPadParams ?: return false
+        if (!pad.isAttachedToWindow) return false
+        val wasNotTouchable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+        val needsRestoreVisual = touchable && (params.alpha < 1f || pad.visibility != View.VISIBLE)
+        val needsHideVisual = !touchable && (params.alpha > 0f || pad.visibility == View.VISIBLE)
+
+        if (touchable && (wasNotTouchable || needsRestoreVisual)) {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            params.alpha = 1f
+            pad.visibility = View.VISIBLE
+            return safeUpdateViewLayout(pad, params)
+        } else if (!touchable && (!wasNotTouchable || needsHideVisual)) {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            params.alpha = 0f
+            pad.visibility = View.INVISIBLE
+            return safeUpdateViewLayout(pad, params)
+        }
+        return true
     }
 
     private fun attachTouchCapturePadIfNeeded() {
@@ -1544,7 +2214,11 @@ class FloatingOverlayService : Service() {
         val pad = TouchTrailOverlayView(
             context = this,
             recordingEngine = container.recordingEngine,
-            showTrailsProvider = { recShowTrails }
+            showTrailsProvider = { recShowTrails },
+            isEchoingProvider = { liveTouchEchoCoordinator.isEchoing },
+            isLiveEchoActiveProvider = {
+                currentSettings.liveTouchEchoEnabled && AccessibilityServiceBridge.isConnected.value
+            }
         )
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -1555,6 +2229,10 @@ class FloatingOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            alpha = 1f
             layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             } else {
@@ -1562,6 +2240,7 @@ class FloatingOverlayService : Service() {
             }
         }
         touchPadView = pad
+        touchPadParams = params
         safeAddView(pad, params)
 
         // Keep the Unified Dock stacked ABOVE the full-screen Touch Pad so buttons stay clickable
@@ -1607,15 +2286,20 @@ class FloatingOverlayService : Service() {
     // 3. STANDALONE DRAGGABLE FLOATING MACRO TRIGGER BUTTONS
     // -------------------------------------------------------------------------
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun syncFloatingButtons(configs: List<FloatingButtonConfig>) {
         val activeIds = configs.map { it.id }.toSet()
 
         val toRemove = floatingButtonViews.keys.filter { it !in activeIds }
         toRemove.forEach { id ->
-            floatingButtonViews.remove(id)?.let { safeRemoveView(it.view) }
+            floatingButtonViews.remove(id)?.let {
+                it.touchController.onExternalCancel()
+                safeRemoveView(it.view)
+            }
         }
 
         val (screenW, screenH) = getScreenDimensions()
+        val shouldBeVisible = areMacroButtonsVisible && dockState != DockState.DOCK_RECORDING
 
         for (config in configs) {
             val sizePx = dpToPx(config.sizeDp.coerceIn(48, 88))
@@ -1630,12 +2314,38 @@ class FloatingOverlayService : Service() {
                     height = sizePx
                 }
 
-                attachDragBehavior(
-                    target = btnView,
-                    rootView = btnView,
-                    params = params,
+                var dragInitialX = clampedX
+                var dragInitialY = clampedY
+                val touchController = HoldTriggerTouchController(
+                    scope = serviceScope,
+                    isDraggable = true,
+                    touchSlopPx = dpToPx(8),
+                    holdStartDelayMs = HoldTriggerTouchController.DEFAULT_DRAGGABLE_HOLD_DELAY_MS,
+                    isHoldModeEnabled = { isFloatingButtonInHoldMode(config.id) },
                     onTap = { onFloatingMacroButtonTapped(config.id) },
-                    onDragFinished = { finalX, finalY ->
+                    onHoldStart = {
+                        isFloatingButtonHoldActive = true
+                        syncAutoHideConditions()
+                        startFloatingButtonHoldPlayback(config.id)
+                    },
+                    onHoldStop = {
+                        isFloatingButtonHoldActive = false
+                        container.playbackEngine.stopAll()
+                        syncAutoHideConditions()
+                    },
+                    onDragStart = {
+                        dragInitialX = params.x
+                        dragInitialY = params.y
+                    },
+                    onDragMove = { dx, dy ->
+                        val (w, h) = getScreenDimensions()
+                        params.x = (dragInitialX + dx).coerceIn(0, (w - btnView.width).coerceAtLeast(0))
+                        params.y = (dragInitialY + dy).coerceIn(0, (h - btnView.height).coerceAtLeast(0))
+                        safeUpdateViewLayout(btnView, params)
+                    },
+                    onDragFinished = {
+                        val finalX = params.x
+                        val finalY = params.y
                         floatingButtonViews[config.id]?.let { managed ->
                             floatingButtonViews[config.id] = managed.copy(
                                 config = managed.config.copy(posX = finalX, posY = finalY)
@@ -1644,11 +2354,35 @@ class FloatingOverlayService : Service() {
                         serviceScope.launch(Dispatchers.IO) {
                             container.macroRepository.updateFloatingButtonPosition(config.id, finalX, finalY)
                         }
+                    },
+                    onVisualHoldChanged = { holding ->
+                        floatingButtonViews[config.id]?.let { managed ->
+                            styleMacroButtonView(
+                                managed.view,
+                                managed.config,
+                                isPlaying = holding || isButtonPlaying(managed.config)
+                            )
+                        }
                     }
                 )
-                btnView.visibility = if (areMacroButtonsVisible) View.VISIBLE else View.GONE
+
+                btnView.setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            dragInitialX = params.x
+                            dragInitialY = params.y
+                            touchController.onActionDown(event.rawX, event.rawY)
+                        }
+                        MotionEvent.ACTION_MOVE -> touchController.onActionMove(event.rawX, event.rawY)
+                        MotionEvent.ACTION_UP -> touchController.onActionUp()
+                        MotionEvent.ACTION_CANCEL -> touchController.onActionCancel()
+                    }
+                    true
+                }
+
+                btnView.visibility = if (shouldBeVisible) View.VISIBLE else View.GONE
                 safeAddView(btnView, params)
-                floatingButtonViews[config.id] = ManagedButtonView(config, btnView, params)
+                floatingButtonViews[config.id] = ManagedButtonView(config, btnView, params, touchController)
             } else {
                 val updatedView = existing.view
                 styleMacroButtonView(updatedView, config, isPlaying = isButtonPlaying(config))
@@ -1658,9 +2392,18 @@ class FloatingOverlayService : Service() {
                     existing.params.x = clampedX
                     existing.params.y = clampedY
                 }
+                updatedView.visibility = if (shouldBeVisible) View.VISIBLE else View.GONE
                 safeUpdateViewLayout(updatedView, existing.params)
                 floatingButtonViews[config.id] = existing.copy(config = config)
             }
+        }
+    }
+
+    private fun applyFloatingButtonsVisibility() {
+        val visible = areMacroButtonsVisible && dockState != DockState.DOCK_RECORDING
+        val vis = if (visible) View.VISIBLE else View.GONE
+        floatingButtonViews.values.forEach { managed ->
+            managed.view.visibility = vis
         }
     }
 
@@ -1696,7 +2439,8 @@ class FloatingOverlayService : Service() {
 
     private fun updateButtonHighlights(state: PlaybackState) {
         floatingButtonViews.values.forEach { managed ->
-            val playing = state is PlaybackState.Playing && managed.config.macroId == state.macroId
+            val playing = managed.touchController.isHoldActive ||
+                (state is PlaybackState.Playing && managed.config.macroId == state.macroId)
             styleMacroButtonView(managed.view, managed.config, isPlaying = playing)
         }
     }
@@ -1704,6 +2448,18 @@ class FloatingOverlayService : Service() {
     private fun isButtonPlaying(config: FloatingButtonConfig): Boolean {
         val state = container.playbackEngine.state.value
         return state is PlaybackState.Playing && config.macroId == state.macroId
+    }
+
+    private fun isFloatingButtonInHoldMode(buttonId: Long): Boolean {
+        if (currentSettings.defaultRepeatMode == RepeatMode.HOLD_TO_REPEAT) return true
+        val macroId = floatingButtonViews[buttonId]?.config?.macroId ?: return false
+        return cachedMacrosById[macroId]?.repeatMode == RepeatMode.HOLD_TO_REPEAT
+    }
+
+    private fun isDockPlayInHoldMode(): Boolean {
+        if (currentSettings.defaultRepeatMode == RepeatMode.HOLD_TO_REPEAT) return true
+        val macro = activeMacroId?.let { cachedMacrosById[it] } ?: cachedMacros.firstOrNull()
+        return macro?.repeatMode == RepeatMode.HOLD_TO_REPEAT
     }
 
     private fun onFloatingMacroButtonTapped(buttonId: Long) {
@@ -1733,6 +2489,104 @@ class FloatingOverlayService : Service() {
         )
     }
 
+    private fun startFloatingButtonHoldPlayback(buttonId: Long) {
+        val config = floatingButtonViews[buttonId]?.config ?: return
+        val macroId = config.macroId
+        val macro = macroId?.let { cachedMacrosById[it] }
+        if (macroId == null || macro == null) {
+            Toast.makeText(
+                this,
+                "Assign a saved macro to '${config.label.ifBlank { "button" }}' in MacroX.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val (width, height) = getScreenDimensions()
+        container.playbackEngine.playMacro(
+            macro = macro,
+            targetWidth = width,
+            targetHeight = height,
+            repeatModeOverride = RepeatMode.HOLD_TO_REPEAT,
+            turboZeroGap = currentSettings.turboZeroGapEnabled,
+            fromScreenTouchHold = true
+        )
+    }
+
+    private fun startDockHoldPlayback(fromScreenTouchHold: Boolean) {
+        val macro = activeMacroId?.let { cachedMacrosById[it] } ?: cachedMacros.firstOrNull()
+        if (macro == null) {
+            Toast.makeText(
+                this,
+                "No saved macro yet — tap ● on the dock to record one.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val (width, height) = getScreenDimensions()
+        container.playbackEngine.playMacro(
+            macro = macro,
+            targetWidth = width,
+            targetHeight = height,
+            speedOverride = currentSettings.defaultPlaybackSpeed,
+            repeatModeOverride = RepeatMode.HOLD_TO_REPEAT,
+            turboZeroGap = currentSettings.turboZeroGapEnabled,
+            fromScreenTouchHold = fromScreenTouchHold
+        )
+    }
+
+    private fun startVolumeUpHoldPlayback() {
+        if (dockState == DockState.DOCK_RECORDING) return
+        val macro = activeMacroId?.let { cachedMacrosById[it] } ?: cachedMacros.firstOrNull()
+        if (macro == null) {
+            Toast.makeText(
+                this,
+                "Select or record a macro before using Volume Up Hold-to-Repeat.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        isVolumeUpHoldActive = true
+        syncAutoHideConditions()
+        startDockHoldPlayback(fromScreenTouchHold = false)
+    }
+
+    private fun stopVolumeUpHoldPlayback() {
+        if (isVolumeUpHoldActive) {
+            isVolumeUpHoldActive = false
+            container.playbackEngine.stopAll()
+            syncAutoHideConditions()
+        }
+    }
+
+    private fun updateDockPlayHoldVisual(isHolding: Boolean) {
+        if (isHolding) {
+            idlePlayBtn?.background = circleDrawable(COLOR_STATUS_WARNING, COLOR_TEXT_PRIMARY)
+        } else {
+            updatePlaybackIndicators(container.playbackEngine.state.value)
+        }
+    }
+
+    private fun isAnyHoldActive(): Boolean =
+        isDockPlayHoldActive || isFloatingButtonHoldActive || isVolumeUpHoldActive
+
+    private fun cancelAllActiveHoldTriggers() {
+        isDockPlayHoldActive = false
+        isFloatingButtonHoldActive = false
+        isVolumeUpHoldActive = false
+        dockPlayHoldController?.onExternalCancel()
+        floatingButtonViews.values.forEach { it.touchController.onExternalCancel() }
+        syncAutoHideConditions()
+    }
+
+    private fun syncAutoHideConditions() {
+        autoHideController.updateConditions(
+            dockState = dockState,
+            isDragging = isDockDragging,
+            isHoldingTrigger = isAnyHoldActive(),
+            delaySec = currentSettings.dockAutoHideDelaySec
+        )
+    }
+
     // -------------------------------------------------------------------------
     // 4. DRAG, EDGE SNAPPING & VIEW HELPERS
     // -------------------------------------------------------------------------
@@ -1755,6 +2609,8 @@ class FloatingOverlayService : Service() {
                     startX = event.rawX
                     startY = event.rawY
                     isDragging = false
+                    isDockDragging = true
+                    syncAutoHideConditions()
                     true
                 }
 
@@ -1774,6 +2630,7 @@ class FloatingOverlayService : Service() {
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isDockDragging = false
                     if (isDragging) {
                         val (w, _) = getScreenDimensions()
                         expandedDockX = params.x
@@ -1782,6 +2639,7 @@ class FloatingOverlayService : Service() {
                         updateEdgeTabShape()
                         persistDockPosition()
                     }
+                    syncAutoHideConditions()
                     true
                 }
 
@@ -2015,15 +2873,45 @@ class FloatingOverlayService : Service() {
     }
 
     private fun getScreenDimensions(): Pair<Int, Int> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
+        val displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+        val rotation = defaultDisplay?.rotation
+        val isLandscape = when (rotation) {
+            Surface.ROTATION_90, Surface.ROTATION_270 -> true
+            Surface.ROTATION_0, Surface.ROTATION_180 -> false
+            else -> resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        }
+
+        val (rawW, rawH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // maximumWindowMetrics reflects full physical display bounds (including status/nav bars
+            // and cutouts), matching MotionEvent.getRawX/getRawY and dispatchGesture() coordinates.
+            val bounds = windowManager.maximumWindowMetrics.bounds
             bounds.width() to bounds.height()
         } else {
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealMetrics(metrics)
+            (defaultDisplay ?: windowManager.defaultDisplay).getRealMetrics(metrics)
             metrics.widthPixels to metrics.heightPixels
         }
+
+        var overlayRight = 0
+        var overlayBottom = 0
+        touchPadView?.let { pad ->
+            if (pad.isAttachedToWindow && pad.width > 0 && pad.height > 0) {
+                val loc = IntArray(2)
+                pad.getLocationOnScreen(loc)
+                overlayRight = loc[0] + pad.width
+                overlayBottom = loc[1] + pad.height
+            }
+        }
+
+        return LiveTouchEchoCoordinator.resolveDisplayBounds(
+            rawWidthPx = rawW,
+            rawHeightPx = rawH,
+            isLandscape = isLandscape,
+            overlayRightPx = overlayRight,
+            overlayBottomPx = overlayBottom
+        )
     }
 
     private fun safeAddView(view: View, params: WindowManager.LayoutParams) {
@@ -2034,13 +2922,17 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun safeUpdateViewLayout(view: View, params: WindowManager.LayoutParams) {
-        try {
+    private fun safeUpdateViewLayout(view: View, params: WindowManager.LayoutParams): Boolean {
+        return try {
             if (view.isAttachedToWindow) {
                 windowManager.updateViewLayout(view, params)
+                true
+            } else {
+                false
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to update overlay view layout", e)
+            false
         }
     }
 

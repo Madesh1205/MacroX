@@ -32,7 +32,8 @@ data class GestureStroke(
 enum class RepeatMode {
     ONCE,
     COUNT,
-    INFINITE
+    INFINITE,
+    HOLD_TO_REPEAT
 }
 
 enum class RecordingMode {
@@ -95,15 +96,23 @@ data class AppSettings(
     val preferredRecordingMode: RecordingMode = RecordingMode.OVERLAY_CAPTURE,
     val recordingCountdownSec: Int = 3,
     val showTouchTrails: Boolean = true,
+    val liveTouchEchoEnabled: Boolean = true,
     val volumeDownEmergencyStop: Boolean = true,
+    val volumeUpHoldToRepeat: Boolean = true,
     val defaultButtonColorArgb: Long = 0xFF9B5CFFL,
     val defaultButtonSizeDp: Int = 60,
     val defaultButtonAlpha: Float = 0.90f,
     val floatingPanelCollapsedByDefault: Boolean = false,
+    val dockAutoHideDelaySec: Int = 3,
+    val autoCreateButtonOnQuickSave: Boolean = true,
     val activeDockMacroId: Long? = null,
     val dockEdge: DockEdge = DockEdge.LEFT,
     val dockPosX: Int = 16,
-    val dockPosY: Int = 220
+    val dockPosY: Int = 220,
+    val preferDirectMode: Boolean = true,
+    val autoFallbackOnDisconnect: Boolean = true,
+    val lastDirectActivationChannel: com.example.direct.DirectActivationChannel =
+        com.example.direct.DirectActivationChannel.NONE
 )
 
 @JsonClass(generateAdapter = true)

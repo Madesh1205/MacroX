@@ -59,6 +59,7 @@ import com.example.ui.components.GameMacroNavigationRail
 import com.example.ui.components.MacroXIcons
 import com.example.ui.components.NavDestinationItem
 import com.example.ui.components.SaveRecordedMacroDialog
+import com.example.ui.screens.ActivationCenterScreen
 import com.example.ui.screens.EditorScreen
 import com.example.ui.screens.FloatingControlsScreen
 import com.example.ui.screens.HomeScreen
@@ -74,6 +75,7 @@ private const val ROUTE_LIBRARY = "library"
 private const val ROUTE_RECORD = "record"
 private const val ROUTE_FLOATING = "floating"
 private const val ROUTE_SETTINGS = "settings"
+private const val ROUTE_ACTIVATE = "activate"
 private const val ROUTE_EDITOR_PATTERN = "editor/{macroId}"
 private fun editorRoute(macroId: Long) = "editor/$macroId"
 
@@ -87,15 +89,20 @@ private val TopNavDestinations = listOf(
 
 class MainActivity : ComponentActivity() {
 
+    private var openActivationCenterTrigger = mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_ACTIVATION_CENTER, false) == true) {
+            openActivationCenterTrigger.value += 1
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
             GameMacroTheme {
-                GameMacroApp()
+                GameMacroApp(openActivationCenterEvent = openActivationCenterTrigger.value)
             }
         }
     }
@@ -103,15 +110,20 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_ACTIVATION_CENTER, false)) {
+            openActivationCenterTrigger.value += 1
+        }
     }
 
     companion object {
         const val EXTRA_OPEN_SAVE_DIALOG = "extra_open_save_dialog"
+        const val EXTRA_OPEN_ACTIVATION_CENTER = "extra_open_activation_center"
     }
 }
 
 @Composable
 fun GameMacroApp(
+    openActivationCenterEvent: Int = 0,
     viewModel: GameMacroViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -129,6 +141,9 @@ fun GameMacroApp(
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
     val isMacroOverlayActive by viewModel.isMacroOverlayActive.collectAsStateWithLifecycle()
     val isRecordingOverlayActive by viewModel.isRecordingOverlayActive.collectAsStateWithLifecycle()
+    val directStatus by viewModel.directStatus.collectAsStateWithLifecycle()
+    val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
+    val wirelessDiscoveryState by viewModel.wirelessDiscoveryState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val sortOption by viewModel.sortOption.collectAsStateWithLifecycle()
 
@@ -143,6 +158,14 @@ fun GameMacroApp(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(openActivationCenterEvent) {
+        if (openActivationCenterEvent > 0 && BuildConfig.DIRECT_MODE_ENABLED) {
+            navController.navigate(ROUTE_ACTIVATE) {
+                launchSingleTop = true
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -240,10 +263,14 @@ fun GameMacroApp(
                                 compatibilityReport = viewModel.compatibilityReport,
                                 playbackState = playbackState,
                                 recordingState = recordingState,
+                                directStatus = directStatus,
                                 isMacroOverlayActive = isMacroOverlayActive,
                                 isRecordingOverlayActive = isRecordingOverlayActive,
                                 onLaunchUnifiedDock = viewModel::launchUnifiedDock,
                                 onStartRecordingClick = { navigateTopLevel(ROUTE_RECORD) },
+                                onOpenActivationCenter = {
+                                    navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
+                                },
                                 onSetDefaultSpeed = viewModel::setDefaultSpeed,
                                 onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
                                 onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
@@ -326,6 +353,8 @@ fun GameMacroApp(
                             RecordingScreen(
                                 preferredMode = settings.preferredRecordingMode,
                                 recordingState = recordingState,
+                                directStatus = directStatus,
+                                preferDirectMode = settings.preferDirectMode,
                                 isRecordingOverlayActive = isRecordingOverlayActive,
                                 permissionStatus = permissionStatus,
                                 compatibilityReport = viewModel.compatibilityReport,
@@ -336,7 +365,10 @@ fun GameMacroApp(
                                 onStopAndSaveRecording = viewModel::stopAndFinalizeRecordingInSession,
                                 onCancelRecording = viewModel::cancelRecordingInSession,
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
-                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) }
+                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenActivationCenter = {
+                                    navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
+                                }
                             )
                         }
 
@@ -354,7 +386,9 @@ fun GameMacroApp(
                                 onUpdateButton = viewModel::updateFloatingButton,
                                 onDeleteButton = viewModel::deleteFloatingButton,
                                 onResetPositions = viewModel::resetFloatingButtonPositions,
-                                onUpdateCollapsedByDefault = viewModel::setPanelCollapsedByDefault
+                                onUpdateCollapsedByDefault = viewModel::setPanelCollapsedByDefault,
+                                onUpdateDockAutoHideDelaySec = viewModel::setDockAutoHideDelaySec,
+                                onUpdateAutoCreateButtonOnQuickSave = viewModel::setAutoCreateButtonOnQuickSave
                             )
                         }
 
@@ -363,14 +397,22 @@ fun GameMacroApp(
                                 settings = settings,
                                 permissionStatus = permissionStatus,
                                 compatibilityReport = viewModel.compatibilityReport,
+                                directStatus = directStatus,
                                 isForegroundServiceActive = isMacroOverlayActive || isRecordingOverlayActive,
+                                onOpenActivationCenter = {
+                                    navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
+                                },
                                 onSetDefaultSpeed = viewModel::setDefaultSpeed,
                                 onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
                                 onSetDefaultRepeatMode = viewModel::setDefaultRepeatMode,
                                 onSetDefaultRepeatCount = viewModel::setDefaultRepeatCount,
                                 onSetPreferredRecordingMode = viewModel::setPreferredRecordingMode,
                                 onSetShowTouchTrails = viewModel::setShowTouchTrails,
+                                onSetLiveTouchEcho = viewModel::setLiveTouchEchoEnabled,
                                 onSetVolumeDownStop = viewModel::setVolumeDownEmergencyStop,
+                                onSetVolumeUpHoldToRepeat = viewModel::setVolumeUpHoldToRepeat,
+                                onSetDockAutoHideDelaySec = viewModel::setDockAutoHideDelaySec,
+                                onSetAutoCreateButtonOnQuickSave = viewModel::setAutoCreateButtonOnQuickSave,
                                 onSetDefaultButtonAppearance = viewModel::setDefaultButtonAppearance,
                                 onSetPanelCollapsedByDefault = viewModel::setPanelCollapsedByDefault,
                                 onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
@@ -382,6 +424,27 @@ fun GameMacroApp(
                                         PermissionsManager.openAppNotificationSettings(context)
                                     }
                                 }
+                            )
+                        }
+
+                        composable(ROUTE_ACTIVATE) {
+                            ActivationCenterScreen(
+                                directStatus = directStatus,
+                                shizukuStatus = shizukuStatus,
+                                wirelessState = wirelessDiscoveryState,
+                                settings = settings,
+                                onBack = { navController.popBackStack() },
+                                onActivateShizuku = viewModel::activateWithShizuku,
+                                onRequestShizukuPermission = viewModel::requestShizukuPermission,
+                                onOpenShizukuApp = viewModel::openShizukuApp,
+                                onStartWirelessDiscovery = viewModel::startWirelessDiscovery,
+                                onStopWirelessDiscovery = viewModel::stopWirelessDiscovery,
+                                onOpenDeveloperOptions = viewModel::openDeveloperOptions,
+                                onTestConnection = viewModel::testDirectConnection,
+                                onStopHelper = viewModel::stopDirectHelper,
+                                onSetPreferDirectMode = viewModel::setPreferDirectMode,
+                                onSetAutoFallback = viewModel::setAutoFallbackOnDisconnect,
+                                onCopiedMessage = viewModel::notifyCopied
                             )
                         }
 

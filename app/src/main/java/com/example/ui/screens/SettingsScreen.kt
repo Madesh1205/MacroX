@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +38,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
+import com.example.direct.DirectEngineStatus
 import com.example.model.AppSettings
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
@@ -60,22 +63,30 @@ import com.example.ui.theme.TextSecondary
 import java.util.Locale
 import kotlin.math.roundToInt
 
+import com.example.overlay.DockAutoHideController
 import com.example.playback.GestureScheduler
 import kotlin.math.abs
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
     permissionStatus: PermissionStatus,
     compatibilityReport: DeviceCompatibilityReport,
+    directStatus: DirectEngineStatus = DirectEngineStatus(),
     isForegroundServiceActive: Boolean,
+    onOpenActivationCenter: () -> Unit = {},
     onSetDefaultSpeed: (Float) -> Unit,
     onSetTurboZeroGap: (Boolean) -> Unit,
     onSetDefaultRepeatMode: (RepeatMode) -> Unit,
     onSetDefaultRepeatCount: (Int) -> Unit,
     onSetPreferredRecordingMode: (RecordingMode) -> Unit,
     onSetShowTouchTrails: (Boolean) -> Unit,
+    onSetLiveTouchEcho: (Boolean) -> Unit,
     onSetVolumeDownStop: (Boolean) -> Unit,
+    onSetVolumeUpHoldToRepeat: (Boolean) -> Unit,
+    onSetDockAutoHideDelaySec: (Int) -> Unit,
+    onSetAutoCreateButtonOnQuickSave: (Boolean) -> Unit,
     onSetDefaultButtonAppearance: (Long, Int, Float) -> Unit,
     onSetPanelCollapsedByDefault: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -134,6 +145,7 @@ fun SettingsScreen(
                             RepeatMode.ONCE -> "Once"
                             RepeatMode.COUNT -> "${settings.defaultRepeatCount}x Repeat"
                             RepeatMode.INFINITE -> "Infinite"
+                            RepeatMode.HOLD_TO_REPEAT -> "Hold to Repeat"
                         },
                         valueColor = TextPrimary
                     )
@@ -186,6 +198,25 @@ fun SettingsScreen(
                                     checkedTrackColor = ElectricPurple,
                                     uncheckedTrackColor = SurfaceElevated
                                 )
+                            )
+                        }
+                    )
+
+                    SectionDivider()
+
+                    SettingsRow(
+                        title = "Live Touch Echo While Recording",
+                        subtitle = "Forwards each completed tap or swipe to the underlying game via Accessibility (~30–80ms echo delay) so game menus open as you record. Toggle GAME mode on the bar for zero-delay passthrough.",
+                        trailing = {
+                            Switch(
+                                checked = settings.liveTouchEchoEnabled,
+                                onCheckedChange = onSetLiveTouchEcho,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = TextPrimary,
+                                    checkedTrackColor = ElectricPurple,
+                                    uncheckedTrackColor = SurfaceElevated
+                                ),
+                                modifier = Modifier.testTag("settings_live_echo_switch")
                             )
                         }
                     )
@@ -278,7 +309,10 @@ fun SettingsScreen(
 
                     Text("Repeat Behaviour", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                     Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         RepeatMode.entries.forEach { mode ->
                             FilterChip(
                                 selected = settings.defaultRepeatMode == mode,
@@ -289,13 +323,15 @@ fun SettingsScreen(
                                             RepeatMode.ONCE -> "Once"
                                             RepeatMode.COUNT -> "Count (${settings.defaultRepeatCount}x)"
                                             RepeatMode.INFINITE -> "Infinite"
+                                            RepeatMode.HOLD_TO_REPEAT -> "Hold"
                                         }
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = PurpleSubtle,
                                     selectedLabelColor = BrightPurple
-                                )
+                                ),
+                                modifier = Modifier.testTag("settings_repeat_${mode.name.lowercase()}")
                             )
                         }
                     }
@@ -311,7 +347,33 @@ fun SettingsScreen(
                                 inactiveTrackColor = SurfaceDivider
                             )
                         )
+                    } else if (settings.defaultRepeatMode == RepeatMode.HOLD_TO_REPEAT) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Repeats while you press & hold a floating button, dock Play, or Volume Up key, and stops queued playback on release.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
                     }
+
+                    SectionDivider()
+
+                    SettingsRow(
+                        title = "Volume Up Hold-to-Repeat",
+                        subtitle = "Hold hardware Volume Up while the Floating Dock is active to repeat the selected macro until released. Recommended when a game cancels injected touch during screen holds. An already-dispatched gesture may finish before release.",
+                        trailing = {
+                            Switch(
+                                checked = settings.volumeUpHoldToRepeat,
+                                onCheckedChange = onSetVolumeUpHoldToRepeat,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = TextPrimary,
+                                    checkedTrackColor = ElectricPurple,
+                                    uncheckedTrackColor = SurfaceElevated
+                                ),
+                                modifier = Modifier.testTag("settings_volume_up_hold_switch")
+                            )
+                        }
+                    )
 
                     SectionDivider()
 
@@ -432,6 +494,55 @@ fun SettingsScreen(
                             )
                         }
                     )
+
+                    SectionDivider()
+
+                    Text("Auto-Hide Dock After Inactivity", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Automatically snaps the idle dock to a translucent edge tab. Pauses during recording, drawer use, dragging, or Hold-to-Repeat.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DockAutoHideController.DELAY_PRESETS_SEC.forEach { sec ->
+                            FilterChip(
+                                selected = settings.dockAutoHideDelaySec == sec,
+                                onClick = { onSetDockAutoHideDelaySec(sec) },
+                                label = { Text(if (sec == 0) "Off" else "${sec}s", maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PurpleSubtle,
+                                    selectedLabelColor = BrightPurple
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_autohide_${sec}s")
+                            )
+                        }
+                    }
+
+                    SectionDivider()
+
+                    SettingsRow(
+                        title = "Auto-Create Button on Quick-Save",
+                        subtitle = "Automatically places a non-overlapping floating trigger button on screen after each newly saved recording",
+                        trailing = {
+                            Switch(
+                                checked = settings.autoCreateButtonOnQuickSave,
+                                onCheckedChange = onSetAutoCreateButtonOnQuickSave,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = TextPrimary,
+                                    checkedTrackColor = ElectricPurple,
+                                    uncheckedTrackColor = SurfaceElevated
+                                ),
+                                modifier = Modifier.testTag("settings_auto_create_btn_switch")
+                            )
+                        }
+                    )
                 }
             }
 
@@ -522,6 +633,21 @@ fun SettingsScreen(
                         valueText = if (permissionStatus.accessibilityServiceConnected) "Connected" else "Disconnected",
                         valueColor = if (permissionStatus.accessibilityServiceConnected) StatusSuccess else StatusWarning
                     )
+                    if (BuildConfig.DIRECT_MODE_ENABLED) {
+                        SectionDivider()
+                        SettingsRow(
+                            title = "Direct Mode Activation",
+                            subtitle = if (directStatus.isActive) {
+                                "Active via ${directStatus.channel.label} (UID ${directStatus.capabilities.helperUid}, PID ${directStatus.capabilities.helperPid})"
+                            } else {
+                                "Optional Shizuku, Wireless ADB, or USB ADB Direct Helper"
+                            },
+                            valueText = if (directStatus.isActive) "Active" else "Configure",
+                            valueColor = if (directStatus.isActive) StatusSuccess else BrightPurple,
+                            onClick = onOpenActivationCenter,
+                            modifier = Modifier.testTag("settings_direct_mode_row")
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
                     Text(
                         text = compatibilityReport.recordingLimitationDetails,
@@ -556,7 +682,7 @@ fun SettingsScreen(
                     SectionDivider()
                     SettingsRow(
                         title = "Privacy",
-                        subtitle = "No analytics, no login, no network permissions, no background screen inspection",
+                        subtitle = "No analytics, no login, no remote servers. Network permissions are used solely for local 127.0.0.1 Direct Helper IPC and Android Wireless ADB mDNS discovery.",
                         valueText = "100% Local",
                         valueColor = StatusSuccess
                     )

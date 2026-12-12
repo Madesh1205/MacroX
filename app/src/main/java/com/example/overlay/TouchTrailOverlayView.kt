@@ -20,7 +20,9 @@ import com.example.recording.RecordingEngine
 class TouchTrailOverlayView(
     context: Context,
     private val recordingEngine: RecordingEngine,
-    private val showTrailsProvider: () -> Boolean
+    private val showTrailsProvider: () -> Boolean,
+    private val isEchoingProvider: () -> Boolean = { false },
+    private val isLiveEchoActiveProvider: () -> Boolean = { false }
 ) : View(context) {
 
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -60,7 +62,7 @@ class TouchTrailOverlayView(
 
     private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(215, 245, 242, 250)
-        textSize = 34f
+        textSize = 32f
         textAlign = Paint.Align.CENTER
     }
 
@@ -77,6 +79,10 @@ class TouchTrailOverlayView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // Defense-in-depth echo-loop prevention while Live Touch Echo is dispatching into the game
+        if (isEchoingProvider() || recordingEngine.isEchoSuspended) {
+            return false
+        }
         recordingEngine.onMotionEvent(event)
         invalidate()
         return true
@@ -143,8 +149,13 @@ class TouchTrailOverlayView(
         canvas.restore()
 
         if (state.recordedStrokes.isEmpty() && state.activeFingerTrails.isEmpty()) {
+            val hint = if (isLiveEchoActiveProvider()) {
+                "LIVE ECHO ON — Taps forward to game (~50ms echo)"
+            } else {
+                "CAPTURE PAD — Tap, Hold, or Swipe (Tap GAME to interact)"
+            }
             canvas.drawText(
-                "CAPTURE PAD ACTIVE — Tap, Hold, or Multi-Touch Swipe",
+                hint,
                 width / 2f,
                 height - 120f,
                 hintPaint

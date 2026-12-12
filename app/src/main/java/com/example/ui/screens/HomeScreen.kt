@@ -41,7 +41,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
+import com.example.direct.DirectConnectionState
+import com.example.direct.DirectEngineStatus
 import com.example.model.AppSettings
 import com.example.model.MacroData
 import com.example.permissions.DeviceCompatibilityReport
@@ -66,6 +69,8 @@ import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.PurpleSubtle
 import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusSuccess
+import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.SurfaceDivider
 import com.example.ui.theme.SurfaceElevated
 import com.example.ui.theme.SurfacePrimary
@@ -86,10 +91,12 @@ fun HomeScreen(
     compatibilityReport: DeviceCompatibilityReport,
     playbackState: PlaybackState,
     recordingState: RecordingSessionState,
+    directStatus: DirectEngineStatus = DirectEngineStatus(),
     isMacroOverlayActive: Boolean,
     isRecordingOverlayActive: Boolean,
     onLaunchUnifiedDock: () -> Unit,
     onStartRecordingClick: () -> Unit,
+    onOpenActivationCenter: () -> Unit = {},
     onSetDefaultSpeed: (Float) -> Unit,
     onSetTurboZeroGap: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -139,6 +146,64 @@ fun HomeScreen(
                     onStopAll = onStopAllPlayback,
                     onDismissMessage = onDismissPlaybackError
                 )
+            }
+
+            // 2b. Direct Mode Activation Card (Shizuku / Wireless ADB / USB ADB)
+            if (BuildConfig.DIRECT_MODE_ENABLED) {
+                item {
+                    MacroStatusCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_direct_activation_card"),
+                        containerColor = if (directStatus.isActive) PurpleSubtle.copy(alpha = 0.38f) else SurfacePrimary,
+                        borderColor = when {
+                            directStatus.isActive -> StatusSuccess.copy(alpha = 0.65f)
+                            directStatus.state == DirectConnectionState.FALLBACK_DISCONNECTED -> StatusWarning.copy(alpha = 0.6f)
+                            else -> ElectricPurple.copy(alpha = 0.45f)
+                        },
+                        onClick = onOpenActivationCenter
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Direct Mode",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TextPrimary
+                                    )
+                                    DirectStatePill(directStatus = directStatus)
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = if (directStatus.isActive) {
+                                        "Active via ${directStatus.channel.label} · Passive raw capture & direct playback ready"
+                                    } else {
+                                        "Activate via Shizuku, Wireless ADB, or USB ADB for passive recording & direct playback"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            SecondaryButton(
+                                text = if (directStatus.isActive) "Manage" else "Activate",
+                                accentColor = if (directStatus.isActive) StatusSuccess else BrightPurple,
+                                borderColor = if (directStatus.isActive) StatusSuccess.copy(alpha = 0.55f) else ElectricPurple.copy(alpha = 0.6f),
+                                onClick = onOpenActivationCenter,
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .testTag("home_direct_activate_button")
+                            )
+                        }
+                    }
+                }
             }
 
             // 3. Unified Gaming Dock Hero Card (1-Tap Launch + Inline Record + Permissions)

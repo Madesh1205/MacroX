@@ -38,6 +38,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
+import com.example.direct.DirectEngineStatus
 import com.example.model.GestureType
 import com.example.model.RecordingMode
 import com.example.permissions.DeviceCompatibilityReport
@@ -71,6 +73,8 @@ import java.util.Locale
 fun RecordingScreen(
     preferredMode: RecordingMode,
     recordingState: RecordingSessionState,
+    directStatus: DirectEngineStatus = DirectEngineStatus(),
+    preferDirectMode: Boolean = true,
     isRecordingOverlayActive: Boolean,
     permissionStatus: PermissionStatus,
     compatibilityReport: DeviceCompatibilityReport,
@@ -81,7 +85,8 @@ fun RecordingScreen(
     onStopAndSaveRecording: () -> Unit,
     onCancelRecording: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenActivationCenter: () -> Unit = {}
 ) {
     var selectedMode by remember(preferredMode, compatibilityReport.supportsAccessibilityMotionCapture) {
         mutableStateOf(
@@ -132,10 +137,24 @@ fun RecordingScreen(
                             color = TextSecondary
                         )
                     }
-                    RecordingIndicator(
-                        status = recordingState.status,
-                        isOverlayRunning = isRecordingOverlayActive
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (BuildConfig.DIRECT_MODE_ENABLED) {
+                            Box(
+                                modifier = Modifier
+                                    .clickable(onClick = onOpenActivationCenter)
+                                    .testTag("record_direct_status_badge")
+                            ) {
+                                DirectStatePill(directStatus = directStatus)
+                            }
+                        }
+                        RecordingIndicator(
+                            status = recordingState.status,
+                            isOverlayRunning = isRecordingOverlayActive
+                        )
+                    }
                 }
             }
 
@@ -314,12 +333,42 @@ fun RecordingScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
+                        if (BuildConfig.DIRECT_MODE_ENABLED &&
+                            directStatus.isActive &&
+                            preferDirectMode &&
+                            directStatus.capabilities.canCaptureRawTouch
+                        ) {
+                            Spacer(Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = StatusSuccess.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = onOpenActivationCenter)
+                                    .testTag("record_direct_active_banner")
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = "Direct Passive Capture Active (${directStatus.channel.label})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = StatusSuccess
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = "Recording will read raw touchscreen events passively without blocking game touches or triggering Live Touch Echo. The mode below stays ready as your automatic fallback.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary
+                                    )
+                                }
+                            }
+                        }
                         Spacer(Modifier.height(12.dp))
 
                         CaptureModeTile(
                             title = "Overlay Touch Pad",
                             badge = "Android 10–15",
-                            description = "Translucent capture layer over your visible game with 1-tap GAME/PAD passthrough toggle.",
+                            description = "Translucent capture layer with Live Touch Echo (~30–80ms echo delay to open game menus) plus a 1-tap GAME/PAD passthrough toggle.",
                             selected = selectedMode == RecordingMode.OVERLAY_CAPTURE,
                             enabled = true,
                             onClick = {

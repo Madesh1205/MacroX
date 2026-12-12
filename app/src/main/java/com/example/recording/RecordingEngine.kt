@@ -43,7 +43,9 @@ data class RecordingSessionState(
  * Multi-touch gesture recording engine shared by Android 14+ AccessibilityService.onMotionEvent
  * and the Android 10-15 translucent Overlay Touch Capture canvas.
  */
-class RecordingEngine {
+class RecordingEngine(
+    private val clockProvider: () -> Long = { SystemClock.uptimeMillis() }
+) {
 
     private val _state = MutableStateFlow(RecordingSessionState())
     val state: StateFlow<RecordingSessionState> = _state.asStateFlow()
@@ -59,11 +61,54 @@ class RecordingEngine {
     private val activeStrokesByPointerId = LinkedHashMap<Int, ActiveStrokeBuilder>()
     private val pointerIdToTrackIndex = LinkedHashMap<Int, Int>()
     private val completedStrokes = mutableListOf<GestureStroke>()
+    private val pendingClusterStrokes = mutableListOf<GestureStroke>()
 
     private var sessionStartRealtimeMs: Long = 0L
     private var pausedAtRealtimeMs: Long = 0L
     private var accumulatedPausedMs: Long = 0L
+    private var echoPausedAtRealtimeMs: Long = 0L
     private var hasReceivedFirstTouch: Boolean = false
+
+    @Volatile
+    var isEchoSuspended: Boolean = false
+        private set
+
+    @Volatile
+    private var onGestureClusterCompleted: ((List<GestureStroke>) -> Unit)? = null
+
+    fun setOnGestureClusterCompleted(listener: ((List<GestureStroke>) -> Unit)?) {
+        onGestureClusterCompleted = listener
+    }
+
+    /**
+     * Temporarily suspends recording clock and rejects incoming touch events while Live Touch Echo
+     * dispatches a completed gesture cluster into the underlying game (echo-loop prevention).
+     */
+    fun suspendClockForEcho() {
+        synchronized(lock) {
+            if (!isEchoSuspended) {
+                isEchoSuspended = true
+                echoPausedAtRealtimeMs = clockProvider()
+            }
+        }
+    }
+
+    /**
+     * Resumes recording clock and touch ingestion after Live Touch Echo completes, subtracting the
+     * echo duration so recorded gesture timing stays faithful to the user's real actions.
+     */
+    fun resumeClockAfterEcho() {
+        synchronized(lock) {
+            if (isEchoSuspended) {
+                val now = clockProvider()
+                if (echoPausedAtRealtimeMs > 0L && hasReceivedFirstTouch) {
+                    accumulatedPausedMs += (now - echoPausedAtRealtimeMs).coerceAtLeast(0L)
+                }
+                echoPausedAtRealtimeMs = 0L
+                isEchoSuspended = false
+            }
+        }
+    }
 
     fun prepareSession(
         mode: RecordingMode,
@@ -86,14 +131,14 @@ class RecordingEngine {
                 orientation = orientation
             )
         }
-        Log.i(TAG, "Recording session prepared: mode=$mode ${screenWidth}x${screenHeight}")
+        safeLogInfo("Recording session prepared: mode=$mode ${screenWidth}x${screenHeight}")
     }
 
     fun startRecording(screenWidth: Int? = null, screenHeight: Int? = null, orientation: Int? = null) {
         synchronized(lock) {
             val current = _state.value
             if (current.status == RecordingStatus.RECORDING) return
-            val now = SystemClock.uptimeMillis()
+            val now = clockProvider()
 
             if (current.status == RecordingStatus.PAUSED && pausedAtRealtimeMs > 0L) {
                 accumulatedPausedMs += (now - pausedAtRealtimeMs).coerceAtLeast(0L)
@@ -113,14 +158,15 @@ class RecordingEngine {
                 )
             }
         }
-        Log.i(TAG, "Recording started")
+        safeLogInfo("Recording started")
     }
 
     fun pauseRecording() {
         synchronized(lock) {
             if (_state.value.status != RecordingStatus.RECORDING) return
-            val now = SystemClock.uptimeMillis()
+            val now = clockProvider()
             finalizeAllActiveStrokes(now)
+            pendingClusterStrokes.clear()
             pausedAtRealtimeMs = now
             _state.update {
                 it.copy(
@@ -132,7 +178,7 @@ class RecordingEngine {
                 )
             }
         }
-        Log.i(TAG, "Recording paused, strokes=${completedStrokes.size}")
+        safeLogInfo("Recording paused, strokes=${completedStrokes.size}")
     }
 
     fun togglePassthrough(): Boolean {
@@ -141,8 +187,9 @@ class RecordingEngine {
             val nextPassthrough = !current.isPassthrough
             if (nextPassthrough && current.status == RecordingStatus.RECORDING) {
                 // Pause active capture when switching to passthrough so the user can interact with the game
-                val now = SystemClock.uptimeMillis()
+                val now = clockProvider()
                 finalizeAllActiveStrokes(now)
+                pendingClusterStrokes.clear()
                 pausedAtRealtimeMs = now
                 _state.update {
                     it.copy(
@@ -154,7 +201,7 @@ class RecordingEngine {
                     )
                 }
             } else if (!nextPassthrough && current.status == RecordingStatus.PAUSED) {
-                val now = SystemClock.uptimeMillis()
+                val now = clockProvider()
                 if (pausedAtRealtimeMs > 0L) {
                     accumulatedPausedMs += (now - pausedAtRealtimeMs).coerceAtLeast(0L)
                     pausedAtRealtimeMs = 0L
@@ -184,73 +231,201 @@ class RecordingEngine {
 
     fun tickElapsed() {
         synchronized(lock) {
-            if (_state.value.status != RecordingStatus.RECORDING) return
-            val now = SystemClock.uptimeMillis()
+            if (_state.value.status != RecordingStatus.RECORDING || isEchoSuspended) return
+            val now = clockProvider()
             val elapsed = currentElapsedMsLocked(now)
             _state.update { it.copy(elapsedMs = elapsed) }
         }
     }
 
     /**
-     * Ingests a real Android MotionEvent from either the Overlay Touch Pad or Android 14+
-     * AccessibilityService.onMotionEvent().
+     * Ingests a real Android MotionEvent from either the Overlay Touch Pad (Android 10-13) or
+     * Android 14+ AccessibilityService.onMotionEvent().
      */
     fun onMotionEvent(event: MotionEvent) {
+        val completedCluster: List<GestureStroke>?
         synchronized(lock) {
-            if (_state.value.status != RecordingStatus.RECORDING) return
+            if (_state.value.status != RecordingStatus.RECORDING || isEchoSuspended) return
+            val pointerCount = event.pointerCount
+            if (pointerCount <= 0) return
 
-            val eventTime = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+            val eventTime = event.eventTime.takeIf { it > 0L } ?: clockProvider()
             val action = event.actionMasked
             val actionIndex = event.actionIndex
 
             when (action) {
                 MotionEvent.ACTION_DOWN,
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    if (!hasReceivedFirstTouch) {
-                        hasReceivedFirstTouch = true
-                        sessionStartRealtimeMs = eventTime
-                        accumulatedPausedMs = 0L
-                    }
+                    if (actionIndex !in 0 until pointerCount) return
                     val pointerId = event.getPointerId(actionIndex)
-                    val x = event.getRawX(actionIndex)
-                    val y = event.getRawY(actionIndex)
-                    beginStrokeLocked(pointerId, x, y, eventTime)
+                    val x = extractDisplayX(event, actionIndex)
+                    val y = extractDisplayY(event, actionIndex)
+                    handlePointerDownLocked(pointerId, x, y, eventTime)
                 }
 
                 MotionEvent.ACTION_MOVE -> {
                     val historySize = event.historySize
-                    for (p in 0 until event.pointerCount) {
+                    for (p in 0 until pointerCount) {
                         val pointerId = event.getPointerId(p)
                         val builder = activeStrokesByPointerId[pointerId] ?: continue
+                        val currX = extractDisplayX(event, p)
+                        val currY = extractDisplayY(event, p)
 
                         // Capture intermediate historical samples for smooth fast swipes
                         for (h in 0 until historySize) {
                             val hTime = event.getHistoricalEventTime(h)
                             val dx = event.getHistoricalX(p, h) - event.getX(p)
                             val dy = event.getHistoricalY(p, h) - event.getY(p)
-                            val hx = event.getRawX(p) + dx
-                            val hy = event.getRawY(p) + dy
+                            val hx = currX + dx
+                            val hy = currY + dy
                             appendMovePointLocked(builder, hx, hy, hTime)
                         }
-                        appendMovePointLocked(builder, event.getRawX(p), event.getRawY(p), eventTime)
+                        appendMovePointLocked(builder, currX, currY, eventTime)
                     }
                 }
 
                 MotionEvent.ACTION_POINTER_UP,
                 MotionEvent.ACTION_UP -> {
+                    if (actionIndex !in 0 until pointerCount) return
                     val pointerId = event.getPointerId(actionIndex)
-                    val x = event.getRawX(actionIndex)
-                    val y = event.getRawY(actionIndex)
+                    val x = extractDisplayX(event, actionIndex)
+                    val y = extractDisplayY(event, actionIndex)
                     finishStrokeLocked(pointerId, x, y, eventTime)
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
                     finalizeAllActiveStrokes(eventTime)
+                    pendingClusterStrokes.clear()
+                    safeLogInfo("ACTION_CANCEL received; active strokes finalized and pending cluster cleared.")
                 }
             }
 
             publishLiveStateLocked(eventTime)
+            completedCluster = takeCompletedClusterIfAllPointersUpLocked(action)
         }
+
+        if (!completedCluster.isNullOrEmpty()) {
+            onGestureClusterCompleted?.invoke(completedCluster)
+        }
+    }
+
+    /**
+     * Pure-JVM pointer sample used to mirror Android MotionEvent frames in deterministic unit tests.
+     */
+    internal data class PointerSample(
+        val pointerId: Int,
+        val rawX: Float,
+        val rawY: Float
+    )
+
+    /**
+     * Pure-JVM MotionEvent-equivalent frame ingestion supporting ACTION_DOWN, ACTION_POINTER_DOWN,
+     * ACTION_MOVE (multi-pointer), ACTION_POINTER_UP, ACTION_UP, and ACTION_CANCEL.
+     */
+    internal fun recordMotionFrame(
+        actionMasked: Int,
+        actionIndex: Int,
+        pointers: List<PointerSample>,
+        eventTimeMs: Long
+    ) {
+        val completedCluster: List<GestureStroke>?
+        synchronized(lock) {
+            if (_state.value.status != RecordingStatus.RECORDING || isEchoSuspended) return
+            if (pointers.isEmpty()) return
+
+            when (actionMasked) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    val sample = pointers.getOrNull(actionIndex) ?: return
+                    handlePointerDownLocked(sample.pointerId, sample.rawX, sample.rawY, eventTimeMs)
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    for (sample in pointers) {
+                        val builder = activeStrokesByPointerId[sample.pointerId] ?: continue
+                        appendMovePointLocked(builder, sample.rawX, sample.rawY, eventTimeMs)
+                    }
+                }
+
+                MotionEvent.ACTION_POINTER_UP,
+                MotionEvent.ACTION_UP -> {
+                    val sample = pointers.getOrNull(actionIndex) ?: return
+                    finishStrokeLocked(sample.pointerId, sample.rawX, sample.rawY, eventTimeMs)
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    finalizeAllActiveStrokes(eventTimeMs)
+                    pendingClusterStrokes.clear()
+                }
+            }
+
+            publishLiveStateLocked(eventTimeMs)
+            completedCluster = takeCompletedClusterIfAllPointersUpLocked(actionMasked)
+        }
+
+        if (!completedCluster.isNullOrEmpty()) {
+            onGestureClusterCompleted?.invoke(completedCluster)
+        }
+    }
+
+    /**
+     * Pure-JVM primitive entry points mirroring [onMotionEvent] for deterministic unit testing.
+     */
+    internal fun recordPointerDown(pointerId: Int, rawX: Float, rawY: Float, eventTimeMs: Long) {
+        synchronized(lock) {
+            if (_state.value.status != RecordingStatus.RECORDING || isEchoSuspended) return
+            handlePointerDownLocked(pointerId, rawX, rawY, eventTimeMs)
+            publishLiveStateLocked(eventTimeMs)
+        }
+    }
+
+    internal fun recordPointerMove(pointerId: Int, rawX: Float, rawY: Float, eventTimeMs: Long) {
+        synchronized(lock) {
+            if (_state.value.status != RecordingStatus.RECORDING || isEchoSuspended) return
+            val builder = activeStrokesByPointerId[pointerId] ?: return
+            appendMovePointLocked(builder, rawX, rawY, eventTimeMs)
+            publishLiveStateLocked(eventTimeMs)
+        }
+    }
+
+    internal fun recordPointerUp(pointerId: Int, rawX: Float, rawY: Float, eventTimeMs: Long) {
+        val completedCluster: List<GestureStroke>?
+        synchronized(lock) {
+            if (_state.value.status != RecordingStatus.RECORDING || isEchoSuspended) return
+            finishStrokeLocked(pointerId, rawX, rawY, eventTimeMs)
+            publishLiveStateLocked(eventTimeMs)
+            completedCluster = takeCompletedClusterIfAllPointersUpLocked(MotionEvent.ACTION_UP)
+        }
+        if (!completedCluster.isNullOrEmpty()) {
+            onGestureClusterCompleted?.invoke(completedCluster)
+        }
+    }
+
+    internal fun recordPointerCancel(eventTimeMs: Long) {
+        synchronized(lock) {
+            if (_state.value.status != RecordingStatus.RECORDING || isEchoSuspended) return
+            finalizeAllActiveStrokes(eventTimeMs)
+            pendingClusterStrokes.clear()
+            publishLiveStateLocked(eventTimeMs)
+        }
+    }
+
+    private fun handlePointerDownLocked(pointerId: Int, rawX: Float, rawY: Float, eventTime: Long) {
+        if (!hasReceivedFirstTouch) {
+            hasReceivedFirstTouch = true
+            sessionStartRealtimeMs = eventTime
+            accumulatedPausedMs = 0L
+        }
+        beginStrokeLocked(pointerId, rawX, rawY, eventTime)
+    }
+
+    private fun takeCompletedClusterIfAllPointersUpLocked(action: Int): List<GestureStroke>? {
+        val isUpAction = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+        if (!isUpAction) return null
+        if (activeStrokesByPointerId.isNotEmpty() || pendingClusterStrokes.isEmpty()) return null
+        val cluster = pendingClusterStrokes.toList()
+        pendingClusterStrokes.clear()
+        return cluster
     }
 
     /**
@@ -258,7 +433,7 @@ class RecordingEngine {
      */
     fun stopAndBuildMacro(defaultName: String = "Macro"): MacroData? {
         synchronized(lock) {
-            val now = SystemClock.uptimeMillis()
+            val now = clockProvider()
             finalizeAllActiveStrokes(now)
 
             val strokesSnapshot = normalizeStartTimes(completedStrokes.toList())
@@ -289,7 +464,7 @@ class RecordingEngine {
                 screenHeight = current.screenHeight,
                 orientation = current.orientation
             )
-            Log.i(TAG, "Recording stopped: strokes=${strokesSnapshot.size}")
+            safeLogInfo("Recording stopped: strokes=${strokesSnapshot.size}")
             return macro
         }
     }
@@ -306,8 +481,9 @@ class RecordingEngine {
         repeatCount: Int = 1
     ): MacroData? {
         synchronized(lock) {
-            val now = SystemClock.uptimeMillis()
+            val now = clockProvider()
             finalizeAllActiveStrokes(now)
+            pendingClusterStrokes.clear()
             if (_state.value.status == RecordingStatus.RECORDING) {
                 pausedAtRealtimeMs = now
             }
@@ -397,8 +573,9 @@ class RecordingEngine {
         rawY: Float,
         eventTime: Long
     ) {
-        val relTime = (eventTime - builder.startElapsedRealtimeMs).coerceAtLeast(0L)
         val last = builder.points.lastOrNull()
+        val rawRelTime = (eventTime - builder.startElapsedRealtimeMs).coerceAtLeast(0L)
+        val relTime = if (last != null) maxOf(rawRelTime, last.relativeTimeMs) else rawRelTime
         if (last != null) {
             val dist = hypot((rawX - last.x).toDouble(), (rawY - last.y).toDouble())
             val dt = relTime - last.relativeTimeMs
@@ -417,16 +594,17 @@ class RecordingEngine {
         }
 
         val type = classifyGesture(builder.points, duration)
-        completedStrokes.add(
-            GestureStroke(
-                id = UUID.randomUUID().toString(),
-                fingerId = builder.fingerTrackIndex,
-                startTimeMs = builder.macroStartTimeMs,
-                durationMs = duration,
-                points = builder.points.toList(),
-                gestureType = type
-            )
+        val finalizedStroke = GestureStroke(
+            id = UUID.randomUUID().toString(),
+            fingerId = builder.fingerTrackIndex,
+            startTimeMs = builder.macroStartTimeMs,
+            durationMs = duration,
+            points = builder.points.toList(),
+            gestureType = type
         )
+        // Store original gesture FIRST before any Live Touch Echo dispatch is attempted
+        completedStrokes.add(finalizedStroke)
+        pendingClusterStrokes.add(finalizedStroke)
     }
 
     private fun finalizeAllActiveStrokes(eventTime: Long) {
@@ -456,7 +634,11 @@ class RecordingEngine {
 
     private fun currentElapsedMsLocked(now: Long): Long {
         if (!hasReceivedFirstTouch && sessionStartRealtimeMs == 0L) return 0L
-        val ref = if (pausedAtRealtimeMs > 0L) pausedAtRealtimeMs else now
+        val ref = when {
+            pausedAtRealtimeMs > 0L -> pausedAtRealtimeMs
+            isEchoSuspended && echoPausedAtRealtimeMs > 0L -> echoPausedAtRealtimeMs
+            else -> now
+        }
         return (ref - sessionStartRealtimeMs - accumulatedPausedMs).coerceAtLeast(0L)
     }
 
@@ -477,10 +659,17 @@ class RecordingEngine {
         activeStrokesByPointerId.clear()
         pointerIdToTrackIndex.clear()
         completedStrokes.clear()
+        pendingClusterStrokes.clear()
         sessionStartRealtimeMs = 0L
         pausedAtRealtimeMs = 0L
         accumulatedPausedMs = 0L
+        echoPausedAtRealtimeMs = 0L
+        isEchoSuspended = false
         hasReceivedFirstTouch = false
+    }
+
+    private fun safeLogInfo(msg: String) {
+        runCatching { Log.i(TAG, msg) }
     }
 
     companion object {
@@ -509,6 +698,18 @@ class RecordingEngine {
             } else {
                 GestureType.TAP
             }
+        }
+
+        fun extractDisplayX(event: MotionEvent, pointerIndex: Int): Float {
+            val raw = runCatching { event.getRawX(pointerIndex) }.getOrDefault(Float.NaN)
+            val x = runCatching { event.getX(pointerIndex) }.getOrDefault(0f)
+            return if (raw.isFinite() && (pointerIndex == 0 || raw != 0f || x == 0f)) raw else x
+        }
+
+        fun extractDisplayY(event: MotionEvent, pointerIndex: Int): Float {
+            val raw = runCatching { event.getRawY(pointerIndex) }.getOrDefault(Float.NaN)
+            val y = runCatching { event.getY(pointerIndex) }.getOrDefault(0f)
+            return if (raw.isFinite() && (pointerIndex == 0 || raw != 0f || y == 0f)) raw else y
         }
 
         fun normalizeStartTimes(strokes: List<GestureStroke>): List<GestureStroke> {

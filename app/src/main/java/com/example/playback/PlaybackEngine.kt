@@ -52,13 +52,19 @@ sealed class PlaybackState {
  */
 interface GestureBatchDispatcher {
     fun isConnected(): Boolean
+    fun canDispatchGestures(): Boolean = isConnected()
     fun maxStrokeCount(): Int
     fun maxGestureDurationMs(): Long
     suspend fun dispatchBatch(batch: DispatchBatch): GestureDispatchOutcome
+    suspend fun dispatchBatch(batch: DispatchBatch, gestureId: String): GestureDispatchOutcome =
+        dispatchBatch(batch)
+    fun onCancelRequested() {}
 }
 
 object AccessibilityGestureBatchDispatcher : GestureBatchDispatcher {
     override fun isConnected(): Boolean = AccessibilityServiceBridge.isConnected.value
+
+    override fun canDispatchGestures(): Boolean = AccessibilityServiceBridge.canDispatchGestures()
 
     override fun maxStrokeCount(): Int = runCatching {
         GestureDescription.getMaxStrokeCount()
@@ -69,8 +75,12 @@ object AccessibilityGestureBatchDispatcher : GestureBatchDispatcher {
     }.getOrDefault(GestureScheduler.DEFAULT_MAX_GESTURE_DURATION_MS)
 
     override suspend fun dispatchBatch(batch: DispatchBatch): GestureDispatchOutcome {
+        return dispatchBatch(batch, gestureId = "")
+    }
+
+    override suspend fun dispatchBatch(batch: DispatchBatch, gestureId: String): GestureDispatchOutcome {
         val gesture = buildGestureDescription(batch)
-        return AccessibilityServiceBridge.dispatchGesture(gesture)
+        return AccessibilityServiceBridge.dispatchGesture(gesture, gestureId)
     }
 
     internal fun buildGestureDescription(batch: DispatchBatch): GestureDescription {
@@ -142,7 +152,8 @@ class PlaybackEngine(
         speedOverride: Float? = null,
         repeatModeOverride: RepeatMode? = null,
         repeatCountOverride: Int? = null,
-        turboZeroGap: Boolean = false
+        turboZeroGap: Boolean = false,
+        fromScreenTouchHold: Boolean = false
     ) {
         stopAll()
 
@@ -161,7 +172,7 @@ class PlaybackEngine(
         val totalIterations: Int? = when (repeatMode) {
             RepeatMode.ONCE -> 1
             RepeatMode.COUNT -> (repeatCountOverride ?: macro.repeatCount).coerceAtLeast(1)
-            RepeatMode.INFINITE -> null
+            RepeatMode.INFINITE, RepeatMode.HOLD_TO_REPEAT -> null
         }
 
         val maxStrokes = dispatcher.maxStrokeCount()
@@ -193,6 +204,7 @@ class PlaybackEngine(
             }
 
             var iteration = 0
+            var consecutiveScreenHoldCancels = 0
             try {
                 while (
                     isActive &&
@@ -242,9 +254,26 @@ class PlaybackEngine(
                         // so Android never cancels an in-flight gesture due to overlapping dispatches.
                         when (val outcome = dispatcher.dispatchBatch(batch)) {
                             GestureDispatchOutcome.Completed -> {
-                                // Proceed to next batch after cancellation re-check
+                                consecutiveScreenHoldCancels = 0
                             }
                             GestureDispatchOutcome.Cancelled -> {
+                                if (repeatMode == RepeatMode.HOLD_TO_REPEAT && fromScreenTouchHold) {
+                                    consecutiveScreenHoldCancels++
+                                    if (consecutiveScreenHoldCancels == 1 && isActive && sessionSequence.get() == sessionId) {
+                                        // Allow one brief retry in case cancellation was a transient finger settle
+                                        delay(25L)
+                                        continue
+                                    }
+                                    safeLogWarn("Screen hold gesture collision on '${macro.name}'")
+                                    updateStateIfCurrent(
+                                        sessionId,
+                                        PlaybackState.Interrupted(
+                                            macroName = macro.name,
+                                            reason = "Your device blocks screen touch + macro together — hold Volume Up for uninterrupted Hold-to-Repeat."
+                                        )
+                                    )
+                                    return@launch
+                                }
                                 safeLogWarn("Gesture cancelled during '${macro.name}'")
                                 updateStateIfCurrent(
                                     sessionId,
@@ -295,6 +324,7 @@ class PlaybackEngine(
         sessionSequence.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
+        dispatcher.onCancelRequested()
         _state.value = PlaybackState.Idle
         safeLogInfo("Playback stopped (STOP ALL)")
     }

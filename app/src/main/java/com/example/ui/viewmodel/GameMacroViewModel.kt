@@ -10,14 +10,21 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.GameMacroApplication
 import com.example.accessibility.AccessibilityServiceBridge
+import com.example.direct.ActiveRecordingPipeline
+import com.example.direct.DirectConnectResult
+import com.example.direct.DirectEngineStatus
+import com.example.direct.activation.ShizukuStatusSnapshot
+import com.example.direct.activation.WirelessAdbDiscoveryState
 import com.example.model.AppSettings
 import com.example.model.FloatingButtonConfig
 import com.example.model.MacroData
 import com.example.model.MacroSortOption
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
+import com.example.overlay.AutoButtonPlacementPlanner
 import com.example.overlay.FloatingOverlayService
 import com.example.overlay.OverlayServiceState
+import com.example.overlay.ScreenBox
 import com.example.permissions.DeviceCompatibilityReport
 import com.example.permissions.PermissionStatus
 import com.example.permissions.PermissionsManager
@@ -45,6 +52,9 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     private val settingsRepository = container.settingsRepository
     private val recordingEngine = container.recordingEngine
     private val playbackEngine = container.playbackEngine
+    private val directCoordinator = container.directCoordinator
+    private val recordingRouter = container.recordingRouter
+    private val playbackRouter = container.playbackRouter
 
     val compatibilityReport: DeviceCompatibilityReport = PermissionsManager.getCompatibilityReport()
 
@@ -79,6 +89,9 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     val recordingState: StateFlow<RecordingSessionState> = recordingEngine.state
     val isMacroOverlayActive: StateFlow<Boolean> = OverlayServiceState.isMacroOverlayActive
     val isRecordingOverlayActive: StateFlow<Boolean> = OverlayServiceState.isRecordingOverlayActive
+    val directStatus: StateFlow<DirectEngineStatus> = directCoordinator.engineStatus
+    val shizukuStatus: StateFlow<ShizukuStatusSnapshot> = directCoordinator.shizukuStatus
+    val wirelessDiscoveryState: StateFlow<WirelessAdbDiscoveryState> = directCoordinator.wirelessDiscoveryState
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -124,12 +137,14 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             settings.collect { cfg ->
                 AccessibilityServiceBridge.volumeDownStopEnabled = cfg.volumeDownEmergencyStop
+                AccessibilityServiceBridge.volumeUpHoldEnabled = cfg.volumeUpHoldToRepeat
             }
         }
     }
 
     fun refreshPermissions() {
         _permissionStatus.value = PermissionsManager.getPermissionStatus(appContext)
+        directCoordinator.shizukuManager.refreshStatus()
     }
 
     fun updateSearchQuery(query: String) {
@@ -149,7 +164,14 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
             emitMessage("Grant 'Display over other apps' permission to launch the floating recording toolbar.")
             return false
         }
-        if (mode == RecordingMode.ACCESSIBILITY_MOTION &&
+        val route = recordingRouter.resolvePipeline(
+            preferredMode = mode,
+            preferDirectMode = settings.value.preferDirectMode,
+            apiLevel = Build.VERSION.SDK_INT,
+            accessibilityConnected = perms.isPlaybackReady
+        )
+        if (route.pipeline != ActiveRecordingPipeline.DIRECT_PASSIVE &&
+            mode == RecordingMode.ACCESSIBILITY_MOTION &&
             (!compatibilityReport.supportsAccessibilityMotionCapture || !perms.isPlaybackReady)
         ) {
             emitMessage("Android 14+ Motion Capture requires the Accessibility Service enabled.")
@@ -164,7 +186,11 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
             emitMessage("Could not start floating recording service. Check overlay permission and battery restrictions.")
             return false
         }
-        emitMessage("Recording toolbar active — switch to your game and press REC.")
+        if (route.pipeline == ActiveRecordingPipeline.DIRECT_PASSIVE) {
+            emitMessage("Direct Mode passive recording ready — switch to your game and press REC.")
+        } else {
+            emitMessage("Recording toolbar active — switch to your game and press REC.")
+        }
         return true
     }
 
@@ -213,7 +239,36 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         recordingEngine.consumePendingSaveMacro()
         viewModelScope.launch {
             val newId = macroRepository.saveMacro(toSave)
-            emitMessage("Saved '${toSave.name}' (${toSave.strokes.size} gestures).")
+            var autoBtnAdded = false
+            if (currentSettings.autoCreateButtonOnQuickSave && newId > 0L) {
+                runCatching {
+                    val existingButtons = macroRepository.getAllFloatingButtonsOnce()
+                    val (w, h) = currentScreenSize()
+                    val density = appContext.resources.displayMetrics.density
+                    val buttonSizePx = (currentSettings.defaultButtonSizeDp.coerceIn(48, 88) * density).toInt()
+                    val dockBox = ScreenBox(
+                        left = currentSettings.dockPosX,
+                        top = currentSettings.dockPosY,
+                        right = currentSettings.dockPosX + (220 * density).toInt(),
+                        bottom = currentSettings.dockPosY + (72 * density).toInt()
+                    )
+                    val planned = AutoButtonPlacementPlanner.buildAutoButtonForMacro(
+                        macro = toSave.copy(id = newId),
+                        existingButtons = existingButtons,
+                        settings = currentSettings,
+                        screenWidthPx = w,
+                        screenHeightPx = h,
+                        buttonSizePx = buttonSizePx,
+                        dockBox = dockBox
+                    )
+                    if (planned != null) {
+                        macroRepository.saveFloatingButton(planned)
+                        autoBtnAdded = true
+                    }
+                }
+            }
+            val suffix = if (autoBtnAdded) " + floating button added." else "."
+            emitMessage("Saved '${toSave.name}' (${toSave.strokes.size} gestures)$suffix")
             onSaved(newId)
         }
     }
@@ -280,8 +335,8 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         repeatCountOverride: Int? = null
     ) {
         refreshPermissions()
-        if (!_permissionStatus.value.isPlaybackReady) {
-            emitMessage("Enable MacroX Gesture Engine in Accessibility Settings to replay macros.")
+        if (!playbackRouter.canDispatchGestures() && !_permissionStatus.value.isPlaybackReady) {
+            emitMessage("Activate Direct Mode or enable MacroX Gesture Engine in Accessibility Settings to replay macros.")
             return
         }
         val (w, h) = currentScreenSize()
@@ -421,12 +476,88 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     fun setPreferredRecordingMode(mode: RecordingMode) = viewModelScope.launch { settingsRepository.updatePreferredRecordingMode(mode) }
     fun setRecordingCountdown(sec: Int) = viewModelScope.launch { settingsRepository.updateRecordingCountdown(sec) }
     fun setShowTouchTrails(show: Boolean) = viewModelScope.launch { settingsRepository.updateShowTouchTrails(show) }
+    fun setLiveTouchEchoEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepository.updateLiveTouchEchoEnabled(enabled) }
     fun setVolumeDownEmergencyStop(enabled: Boolean) = viewModelScope.launch { settingsRepository.updateVolumeDownEmergencyStop(enabled) }
+    fun setVolumeUpHoldToRepeat(enabled: Boolean) = viewModelScope.launch { settingsRepository.updateVolumeUpHoldToRepeat(enabled) }
+    fun setDockAutoHideDelaySec(delaySec: Int) = viewModelScope.launch { settingsRepository.updateDockAutoHideDelaySec(delaySec) }
+    fun setAutoCreateButtonOnQuickSave(enabled: Boolean) = viewModelScope.launch { settingsRepository.updateAutoCreateButtonOnQuickSave(enabled) }
     fun setDefaultButtonAppearance(colorArgb: Long, sizeDp: Int, alpha: Float) = viewModelScope.launch {
         settingsRepository.updateDefaultButtonAppearance(colorArgb, sizeDp, alpha)
     }
     fun setPanelCollapsedByDefault(collapsed: Boolean) = viewModelScope.launch {
         settingsRepository.updatePanelCollapsedByDefault(collapsed)
+    }
+
+    // Direct Mode actions
+    fun setPreferDirectMode(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.updatePreferDirectMode(enabled)
+    }
+
+    fun setAutoFallbackOnDisconnect(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.updateAutoFallbackOnDisconnect(enabled)
+    }
+
+    fun activateWithShizuku() {
+        viewModelScope.launch {
+            emitMessage("Starting MacroX Direct Helper via Shizuku...")
+            when (val res = directCoordinator.activateWithShizuku()) {
+                is DirectConnectResult.Connected -> {
+                    emitMessage("Direct Mode active via Shizuku (UID ${res.status.capabilities.helperUid}).")
+                }
+                is DirectConnectResult.Failed -> {
+                    emitMessage(res.reason)
+                }
+            }
+        }
+    }
+
+    fun requestShizukuPermission() {
+        val requested = directCoordinator.shizukuManager.requestPermission()
+        if (!requested) {
+            emitMessage("Open Shizuku and start its service before granting permission.")
+        }
+    }
+
+    fun openShizukuApp() {
+        if (!directCoordinator.shizukuManager.openShizukuApp()) {
+            emitMessage("Shizuku is not installed on this device.")
+        }
+    }
+
+    fun startWirelessDiscovery() {
+        directCoordinator.wirelessDiscovery.startDiscovery()
+    }
+
+    fun stopWirelessDiscovery() {
+        directCoordinator.wirelessDiscovery.stopDiscovery()
+    }
+
+    fun openDeveloperOptions() {
+        if (!directCoordinator.wirelessDiscovery.openDeveloperOptions()) {
+            emitMessage("Open Settings > Developer Options > Wireless Debugging manually.")
+        }
+    }
+
+    fun testDirectConnection() {
+        viewModelScope.launch {
+            val status = directCoordinator.testConnection()
+            if (status.isActive) {
+                emitMessage("Direct Helper connected (${status.channel.label}, UID ${status.capabilities.helperUid}, PID ${status.capabilities.helperPid}).")
+            } else {
+                emitMessage(status.statusSummary)
+            }
+        }
+    }
+
+    fun stopDirectHelper() {
+        viewModelScope.launch {
+            directCoordinator.stopDirectHelper()
+            emitMessage("Direct Helper stopped. MacroX automatically fell back to standard mode.")
+        }
+    }
+
+    fun notifyCopied(label: String) {
+        emitMessage("Copied $label to clipboard.")
     }
 
     private fun currentScreenSize(): Pair<Int, Int> {

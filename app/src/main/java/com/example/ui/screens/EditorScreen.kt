@@ -8,6 +8,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -97,7 +99,7 @@ import com.example.playback.GestureScheduler
 import com.example.ui.theme.SurfaceElevated
 import kotlin.math.abs
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun EditorScreen(
     macro: MacroData?,
@@ -458,7 +460,10 @@ fun EditorScreen(
                             )
                         }
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = SurfaceDivider)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             RepeatMode.entries.forEach { mode ->
                                 FilterChip(
                                     selected = draft.repeatMode == mode,
@@ -469,13 +474,15 @@ fun EditorScreen(
                                                 RepeatMode.ONCE -> "Once"
                                                 RepeatMode.COUNT -> "Repeat (${draft.repeatCount}x)"
                                                 RepeatMode.INFINITE -> "Infinite"
+                                                RepeatMode.HOLD_TO_REPEAT -> "Hold"
                                             }
                                         )
                                     },
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = PurpleSubtle,
                                         selectedLabelColor = BrightPurple
-                                    )
+                                    ),
+                                    modifier = Modifier.testTag("editor_repeat_${mode.name.lowercase()}")
                                 )
                             }
                         }
@@ -490,6 +497,13 @@ fun EditorScreen(
                                     activeTrackColor = BrightPurple,
                                     inactiveTrackColor = SurfaceDivider
                                 )
+                            )
+                        } else if (draft.repeatMode == RepeatMode.HOLD_TO_REPEAT) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Press and hold a floating button, dock Play, or Volume Up key to loop until released.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
                             )
                         }
                     }

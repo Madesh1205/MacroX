@@ -109,6 +109,10 @@ class MacroRepository(
         }
     }
 
+    suspend fun getAllFloatingButtonsOnce(): List<FloatingButtonConfig> {
+        return floatingButtonDao.getAllButtonsOnce().map { it.toDomain() }
+    }
+
     suspend fun saveFloatingButton(config: FloatingButtonConfig): Long {
         return floatingButtonDao.insertButton(FloatingButtonEntity.fromDomain(config))
     }
