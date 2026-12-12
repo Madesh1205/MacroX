@@ -1,0 +1,603 @@
+package com.example
+
+import android.content.ComponentName
+import android.content.ServiceConnection
+import android.os.IBinder
+import android.os.IInterface
+import android.os.Parcel
+import com.example.direct.DirectActivationChannel
+import com.example.direct.DirectCapabilities
+import com.example.direct.DirectConnectResult
+import com.example.direct.DirectEngineClient
+import com.example.direct.DirectPointerPoint
+import com.example.direct.activation.ShizukuActivationManager
+import com.example.direct.activation.ShizukuBindGateway
+import com.example.direct.activation.ShizukuStatusSnapshot
+import com.example.direct.activation.UsbAdbActivationHelper
+import com.example.direct.activation.WirelessAdbDiscoveryManager
+import com.example.direct.adb.AdbKeyStore
+import com.example.direct.adb.AdbLaunchResult
+import com.example.direct.adb.AdbPairResult
+import com.example.direct.adb.AdbTlsClient
+import com.example.direct.adb.Spake2Protocol
+import com.example.direct.helper.DirectHelperServer
+import com.example.direct.helper.DirectMotionEventSink
+import com.example.direct.helper.DirectTouchInjector
+import com.example.direct.protocol.DirectIpcProtocol
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileDescriptor
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.X509Certificate
+import java.security.interfaces.RSAPublicKey
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.crypto.AEADBadTagException
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Pure-JVM verification suite for Android 11+ Wireless Debugging pairing/launch crypto
+ * (`AdbKeyStore`, `Spake2Protocol`, `AdbTlsClient`, `WirelessAdbDiscoveryManager`) and
+ * `ShizukuActivationManager` timeout cleanup + non-daemon retry recovery.
+ *
+ * NOTE ON TEST BOUNDARIES:
+ * - Crypto, X.509 DER, AOSP RSA public key struct, TLS 1.3 handshake, SPAKE2 + AES-128-GCM,
+ *   ADB CNXN/STLS/AUTH/shell,v2 packet framing, and loopback `DirectHelperServer` IPC run live
+ *   against real JVM sockets and JCA crypto.
+ * - Real `adbd` on Android 11+ phones and real `moe.shizuku.privileged.api` Binder IPC still
+ *   require physical-device verification.
+ */
+class WirelessPairingAndShizukuTest {
+
+    // -------------------------------------------------------------------------
+    // 1. AdbKeyStore: RSA-2048 identity, X.509 DER cert, AOSP 524-byte pubkey
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun adbKeyStore_persistsRsaIdentityX509AndAospStruct() {
+        val tempDir = Files.createTempDirectory("macrox_adb_key_test").toFile()
+        try {
+            val store1 = AdbKeyStore(tempDir, keyLabel = "macrox@test")
+            assertFalse(store1.hasPairedSuccessfully())
+
+            val id1 = store1.getOrCreateIdentity()
+            assertEquals("RSA", id1.keyPair.public.algorithm)
+            id1.certificate.verify(id1.keyPair.public)
+
+            val parts = id1.adbPublicKeyLine.split(' ')
+            assertEquals(2, parts.size)
+            assertEquals("macrox@test", parts[1])
+
+            val rawStruct = Base64.getDecoder().decode(parts[0])
+            assertEquals(524, rawStruct.size)
+            val buf = ByteBuffer.wrap(rawStruct).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(64, buf.getInt(0)) // RSANUMWORDS for 2048-bit RSA
+            val pubExponent = (id1.keyPair.public as RSAPublicKey).publicExponent.toInt()
+            assertEquals(pubExponent, buf.getInt(520))
+
+            store1.markPairedSuccessfully()
+            assertTrue(store1.hasPairedSuccessfully())
+
+            val store2 = AdbKeyStore(tempDir, keyLabel = "macrox@test")
+            assertTrue(store2.hasPairedSuccessfully())
+            val id2 = store2.getOrCreateIdentity()
+            assertEquals(
+                (id1.keyPair.public as RSAPublicKey).modulus,
+                (id2.keyPair.public as RSAPublicKey).modulus
+            )
+            assertEquals(id1.adbPublicKeyLine, id2.adbPublicKeyLine)
+
+            store2.clearPairedState()
+            assertFalse(store2.hasPairedSuccessfully())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Spake2Protocol: Edwards25519 key agreement & AES-128-GCM tag checks
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun spake2Protocol_matchingPinMatchesAndWrongPinFailsGcm() {
+        val exportedSecret = ByteArray(64) { (it * 7 + 3).toByte() }
+        val clientSecretInput = "482913".toByteArray(Charsets.UTF_8) + exportedSecret
+        val serverSameInput = "482913".toByteArray(Charsets.UTF_8) + exportedSecret
+        val serverWrongInput = "999999".toByteArray(Charsets.UTF_8) + exportedSecret
+
+        val alice = Spake2Protocol.Spake2Session(Spake2Protocol.Role.CLIENT, clientSecretInput)
+        val bob = Spake2Protocol.Spake2Session(Spake2Protocol.Role.SERVER, serverSameInput)
+
+        val msgA = alice.generateMessage()
+        val msgB = bob.generateMessage()
+        assertEquals(32, msgA.size)
+        assertEquals(32, msgB.size)
+
+        val keyA = alice.processPeerMessage(msgB)
+        val keyB = bob.processPeerMessage(msgA)
+        assertArrayEquals(keyA, keyB)
+
+        val cipherA = Spake2Protocol.Aes128GcmCipher(keyA)
+        val cipherB = Spake2Protocol.Aes128GcmCipher(keyB)
+        val peerInfo = Spake2Protocol.buildPeerInfo(
+            Spake2Protocol.PEER_INFO_TYPE_ADB_RSA_PUB_KEY,
+            "AAAA_PUB_KEY macrox@test"
+        )
+        assertEquals(Spake2Protocol.PEER_INFO_TOTAL_SIZE, peerInfo.size)
+        assertEquals(
+            Spake2Protocol.PEER_INFO_TYPE_ADB_RSA_PUB_KEY,
+            Spake2Protocol.parsePeerInfoType(peerInfo)
+        )
+
+        val encrypted = cipherA.encrypt(peerInfo)
+        val decrypted = cipherB.decrypt(encrypted)
+        assertArrayEquals(peerInfo, decrypted)
+
+        // Mismatched PIN MUST derive a different secret and fail AES-128-GCM authentication
+        val wrongBob = Spake2Protocol.Spake2Session(Spake2Protocol.Role.SERVER, serverWrongInput)
+        val alice2 = Spake2Protocol.Spake2Session(Spake2Protocol.Role.CLIENT, clientSecretInput)
+        val wrongMsg = wrongBob.generateMessage()
+        val okMsg = alice2.generateMessage()
+        val wrongCipher = Spake2Protocol.Aes128GcmCipher(wrongBob.processPeerMessage(okMsg))
+        val okCipher = Spake2Protocol.Aes128GcmCipher(alice2.processPeerMessage(wrongMsg))
+
+        val ct = okCipher.encrypt(peerInfo)
+        var tagRejected = false
+        try {
+            wrongCipher.decrypt(ct)
+        } catch (_: AEADBadTagException) {
+            tagRejected = true
+        }
+        assertTrue("Expected AEADBadTagException for mismatched 6-digit pairing PIN", tagRejected)
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. AdbTlsClient.pair: Real TLS 1.3 loopback pairing server (valid + wrong PIN)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun adbTlsClient_pairOverLoopbackTls13_succeedsForValidCodeAndRejectsWrongCode() {
+        val tempDir = Files.createTempDirectory("macrox_pair_tls_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val clientStore = AdbKeyStore(File(tempDir, "client"), "macrox@client")
+            val serverStore = AdbKeyStore(File(tempDir, "server"), "adbd@server")
+            val clientIdentity = clientStore.getOrCreateIdentity()
+            val serverIdentity = serverStore.getOrCreateIdentity()
+
+            val sharedTlsKeyMaterial = ByteArray(64) { (0xA5 xor it).toByte() }
+            val adbTlsClient = AdbTlsClient { _, _, _ -> sharedTlsKeyMaterial }
+
+            val serverCtx = buildServerSslContext(serverIdentity)
+            val serverSocket = (serverCtx.serverSocketFactory.createServerSocket(0, 1, InetAddress.getLoopbackAddress()) as SSLServerSocket).apply {
+                enabledProtocols = arrayOf("TLSv1.3")
+                soTimeout = 5_000
+            }
+
+            // Round 1: Valid PIN -> Paired
+            val expectedPin = "654321"
+            val f1 = executor.submit<ByteArray?> {
+                acceptAndRunPairingServer(serverSocket, expectedPin, sharedTlsKeyMaterial)
+            }
+            val pairOk = adbTlsClient.pair(
+                host = "127.0.0.1",
+                port = serverSocket.localPort,
+                pairingCode = expectedPin,
+                identity = clientIdentity,
+                timeoutMs = 5_000
+            )
+            val receivedPeerInfo = f1.get(5, TimeUnit.SECONDS)
+            assertTrue("Expected Paired, got $pairOk", pairOk is AdbPairResult.Paired)
+            assertNotNull(receivedPeerInfo)
+            val receivedText = String(receivedPeerInfo!!, 1, clientIdentity.adbPublicKeyLine.length, Charsets.UTF_8)
+            assertEquals(clientIdentity.adbPublicKeyLine, receivedText)
+
+            // Round 2: Wrong PIN -> Failed(isBadCode = true)
+            val f2 = executor.submit<ByteArray?> {
+                acceptAndRunPairingServer(serverSocket, expectedPin, sharedTlsKeyMaterial)
+            }
+            val pairBad = adbTlsClient.pair(
+                host = "127.0.0.1",
+                port = serverSocket.localPort,
+                pairingCode = "111222",
+                identity = clientIdentity,
+                timeoutMs = 5_000
+            )
+            f2.get(5, TimeUnit.SECONDS)
+            serverSocket.close()
+
+            assertTrue("Expected AdbPairResult.Failed, got $pairBad", pairBad is AdbPairResult.Failed)
+            assertTrue((pairBad as AdbPairResult.Failed).isBadCode)
+
+            // Local validation check before opening socket
+            val invalidCodeRes = adbTlsClient.pair("127.0.0.1", 5555, "123", clientIdentity)
+            assertTrue(invalidCodeRes is AdbPairResult.Failed)
+        } finally {
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. AdbTlsClient.launchDirectHelper: Loopback mock adbd (STLS + shell,v2 STDIN token)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun adbTlsClient_launchDirectHelper_passesTokenViaStdinNeverOnCommandLine() {
+        val tempDir = Files.createTempDirectory("macrox_launch_adb_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val clientStore = AdbKeyStore(File(tempDir, "client"), "macrox@client")
+            val serverStore = AdbKeyStore(File(tempDir, "server"), "adbd@server")
+            val clientIdentity = clientStore.getOrCreateIdentity()
+            val serverIdentity = serverStore.getOrCreateIdentity()
+            val sessionToken = DirectIpcProtocol.generateSessionToken()
+
+            val mockAdbd = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+                soTimeout = 5_000
+            }
+
+            val observedOpenCmd = CopyOnWriteArrayList<String>()
+            val observedStdinToken = CopyOnWriteArrayList<String>()
+            val sawValidAuthSig = CopyOnWriteArrayList<Boolean>()
+
+            val serverFuture = executor.submit {
+                mockAdbd.accept().use { raw ->
+                    raw.soTimeout = 5_000
+                    var inStream = BufferedInputStream(raw.inputStream)
+                    var outStream = raw.outputStream
+
+                    val cnxn = AdbTlsClient.readAdbPacket(inStream)
+                    assertEquals(AdbTlsClient.CMD_CNXN, cnxn.command)
+
+                    // Ask client for STLS TLS 1.3 upgrade
+                    AdbTlsClient.writeAdbPacket(
+                        outStream,
+                        AdbTlsClient.AdbPacket(AdbTlsClient.CMD_STLS, AdbTlsClient.A_VERSION, 0, ByteArray(0))
+                    )
+                    val stlsAck = AdbTlsClient.readAdbPacket(inStream)
+                    assertEquals(AdbTlsClient.CMD_STLS, stlsAck.command)
+
+                    val serverCtx = buildServerSslContext(serverIdentity)
+                    val tlsSock = (serverCtx.socketFactory.createSocket(
+                        raw,
+                        raw.inetAddress.hostAddress,
+                        raw.port,
+                        true
+                    ) as SSLSocket).apply {
+                        useClientMode = false
+                        wantClientAuth = true
+                        enabledProtocols = arrayOf("TLSv1.3")
+                        startHandshake()
+                    }
+                    inStream = BufferedInputStream(tlsSock.inputStream)
+                    outStream = tlsSock.outputStream
+
+                    // Also exercise AUTH RSA challenge -> client signs challenge -> server replies CNXN
+                    val challenge = ByteArray(20) { (it + 11).toByte() }
+                    AdbTlsClient.writeAdbPacket(
+                        outStream,
+                        AdbTlsClient.AdbPacket(AdbTlsClient.CMD_AUTH, AdbTlsClient.AUTH_TOKEN, 0, challenge)
+                    )
+                    val authSigPkt = AdbTlsClient.readAdbPacket(inStream)
+                    assertEquals(AdbTlsClient.CMD_AUTH, authSigPkt.command)
+                    assertEquals(AdbTlsClient.AUTH_SIGNATURE, authSigPkt.arg0)
+
+                    val verifier = Signature.getInstance("SHA1withRSA").apply {
+                        initVerify(clientIdentity.keyPair.public)
+                        update(challenge)
+                    }
+                    sawValidAuthSig.add(verifier.verify(authSigPkt.data))
+
+                    AdbTlsClient.writeAdbPacket(
+                        outStream,
+                        AdbTlsClient.AdbPacket(
+                            AdbTlsClient.CMD_CNXN,
+                            AdbTlsClient.A_VERSION,
+                            AdbTlsClient.MAX_PAYLOAD,
+                            "device::ro.product.name=test\u0000".toByteArray(Charsets.UTF_8)
+                        )
+                    )
+
+                    // Receive shell,v2 OPEN
+                    val openPkt = AdbTlsClient.readAdbPacket(inStream)
+                    assertEquals(AdbTlsClient.CMD_OPEN, openPkt.command)
+                    val openDest = String(openPkt.data, Charsets.UTF_8).trimEnd('\u0000')
+                    observedOpenCmd.add(openDest)
+                    val clientLocalId = openPkt.arg0
+                    val serverRemoteId = 77
+
+                    AdbTlsClient.writeAdbPacket(
+                        outStream,
+                        AdbTlsClient.AdbPacket(AdbTlsClient.CMD_OKAY, serverRemoteId, clientLocalId, ByteArray(0))
+                    )
+
+                    // Read shell,v2 STDIN packet carrying the 256-bit token
+                    val stdinPkt = AdbTlsClient.readAdbPacket(inStream)
+                    assertEquals(AdbTlsClient.CMD_WRTE, stdinPkt.command)
+                    assertEquals(0.toByte(), stdinPkt.data[0]) // SHELL_V2_ID_STDIN
+                    val stdinLen = ByteBuffer.wrap(stdinPkt.data, 1, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    val tokenStr = String(stdinPkt.data, 5, stdinLen, Charsets.UTF_8).trim()
+                    observedStdinToken.add(tokenStr)
+
+                    // Send stdout launch confirmation + exit 0
+                    val stdoutPayload = AdbTlsClient.encodeShellV2Frame(
+                        1,
+                        "${AdbTlsClient.LAUNCH_OK_MARKER}\n".toByteArray(Charsets.UTF_8)
+                    )
+                    AdbTlsClient.writeAdbPacket(
+                        outStream,
+                        AdbTlsClient.AdbPacket(AdbTlsClient.CMD_WRTE, serverRemoteId, clientLocalId, stdoutPayload)
+                    )
+                    val okAck = AdbTlsClient.readAdbPacket(inStream)
+                    assertEquals(AdbTlsClient.CMD_OKAY, okAck.command)
+
+                    val exitPayload = AdbTlsClient.encodeShellV2Frame(3, byteArrayOf(0))
+                    AdbTlsClient.writeAdbPacket(
+                        outStream,
+                        AdbTlsClient.AdbPacket(AdbTlsClient.CMD_WRTE, serverRemoteId, clientLocalId, exitPayload)
+                    )
+                }
+            }
+
+            val adbTlsClient = AdbTlsClient()
+            val launchRes = adbTlsClient.launchDirectHelper(
+                host = "127.0.0.1",
+                port = mockAdbd.localPort,
+                identity = clientIdentity,
+                appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                processTag = UsbAdbActivationHelper.HELPER_PROCESS_TAG,
+                ipcPort = 47821,
+                sessionToken = sessionToken,
+                timeoutMs = 5_000
+            )
+            serverFuture.get(5, TimeUnit.SECONDS)
+            mockAdbd.close()
+
+            assertTrue("Expected AdbLaunchResult.Launched, got $launchRes", launchRes is AdbLaunchResult.Launched)
+            assertEquals(listOf(true), sawValidAuthSig)
+            assertEquals(1, observedOpenCmd.size)
+            assertTrue(observedOpenCmd[0].startsWith("shell,v2,TERM=dumb:"))
+            assertTrue(observedOpenCmd[0].contains("--stdin-auth --channel WIRELESS_ADB"))
+            assertFalse("Token MUST NOT appear on command line", observedOpenCmd[0].contains(sessionToken))
+            assertEquals(listOf(sessionToken), observedStdinToken)
+        } finally {
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. WirelessAdbDiscoveryManager.parseHostPort edge cases
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun wirelessDiscovery_parseHostPort_handlesIpv4Ipv6AndInvalidInputs() {
+        assertEquals("192.168.1.42" to 37123, WirelessAdbDiscoveryManager.parseHostPort(" 192.168.1.42:37123 "))
+        assertEquals("fe80::1a2b" to 44444, WirelessAdbDiscoveryManager.parseHostPort("[fe80::1a2b]:44444"))
+        assertNull(WirelessAdbDiscoveryManager.parseHostPort(null))
+        assertNull(WirelessAdbDiscoveryManager.parseHostPort(""))
+        assertNull(WirelessAdbDiscoveryManager.parseHostPort("192.168.1.42"))
+        assertNull(WirelessAdbDiscoveryManager.parseHostPort("192.168.1.42:0"))
+        assertNull(WirelessAdbDiscoveryManager.parseHostPort("192.168.1.42:70000"))
+        assertNull(WirelessAdbDiscoveryManager.parseHostPort("[fe80::1:44444"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. ShizukuActivationManager: timeout cleanup + automatic non-daemon retry
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun shizukuActivation_recoversFromDaemonTimeoutWithUnbindAndNonDaemonRetry() = runBlocking {
+        val fakeSink = object : DirectMotionEventSink {
+            override val isAvailable: Boolean = true
+            override val backendDescription: String = "FakeTestSink"
+            override fun injectFrame(
+                downTimeMs: Long,
+                eventTimeMs: Long,
+                actionMasked: Int,
+                actionIndex: Int,
+                pointers: List<DirectPointerPoint>
+            ): Boolean = true
+        }
+        val directEngine = DirectEngineClient(bootIdProvider = { "boot-test-1" })
+
+        val boundDaemonFlags = CopyOnWriteArrayList<Boolean>()
+        val boundTags = CopyOnWriteArrayList<String>()
+        val unboundRemovals = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        var runningServer: DirectHelperServer? = null
+
+        data class FakeArgs(val daemon: Boolean, val tag: String)
+        val dummyBinder = object : IBinder {
+            override fun getInterfaceDescriptor(): String = "fake.shizuku.Service"
+            override fun pingBinder(): Boolean = true
+            override fun isBinderAlive(): Boolean = true
+            override fun queryLocalInterface(descriptor: String): IInterface? = null
+            override fun dump(fd: FileDescriptor, args: Array<out String>?) = Unit
+            override fun dumpAsync(fd: FileDescriptor, args: Array<out String>?) = Unit
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean = true
+            override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) = Unit
+            override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean = true
+        }
+
+        val gateway = object : ShizukuBindGateway {
+            override fun buildUserServiceArgs(
+                packageName: String,
+                className: String,
+                daemon: Boolean,
+                tag: String,
+                processSuffix: String,
+                versionCode: Int
+            ): Any = FakeArgs(daemon, tag)
+
+            override fun bindUserService(args: Any, conn: ServiceConnection) {
+                val fa = args as FakeArgs
+                boundDaemonFlags.add(fa.daemon)
+                boundTags.add(fa.tag)
+                if (!fa.daemon) {
+                    // Attempt 2 (non-daemon retry) connects immediately; Attempt 1 intentionally times out
+                    conn.onServiceConnected(null as ComponentName?, dummyBinder)
+                }
+            }
+
+            override fun unbindUserService(args: Any, conn: ServiceConnection, remove: Boolean) {
+                val fa = args as FakeArgs
+                unboundRemovals.add(fa.tag to remove)
+            }
+
+            override fun isBinderAlive(binder: IBinder): Boolean = true
+
+            override fun startHelperOverBinder(binder: IBinder, requestedPort: Int, token: String): Pair<Int, String> {
+                val srv = DirectHelperServer(
+                    port = 0, // ephemeral loopback port so it never collides
+                    sessionToken = token,
+                    capabilitiesProvider = {
+                        DirectCapabilities(
+                            canCaptureRawTouch = true,
+                            canInjectDirectTouch = true,
+                            touchDevicePath = "/dev/input/event1",
+                            axisMinX = 0,
+                            axisMaxX = 1080,
+                            axisMinY = 0,
+                            axisMaxY = 2400,
+                            helperUid = 2000,
+                            helperPid = 12345,
+                            bootId = "boot-test-1"
+                        )
+                    },
+                    touchInjector = DirectTouchInjector(fakeSink)
+                )
+                val actualPort = srv.start()
+                runningServer = srv
+                return actualPort to "boot-test-1"
+            }
+
+            override fun stopHelperOverBinder(binder: IBinder) {
+                runningServer?.stop()
+                runningServer = null
+            }
+        }
+
+        val manager = ShizukuActivationManager(
+            packageName = UsbAdbActivationHelper.APP_PACKAGE,
+            versionCode = 4,
+            directEngine = directEngine,
+            gateway = gateway,
+            statusProbe = {
+                ShizukuStatusSnapshot(
+                    isInstalled = true,
+                    isBinderRunning = true,
+                    isPermissionGranted = true,
+                    shizukuUid = 2000,
+                    statusDetail = "Ready"
+                )
+            },
+            bindTimeoutMs = 150L,
+            registerSystemListeners = false
+        )
+
+        try {
+            val result = manager.activateDirectHelper()
+            assertTrue("Expected Connected after non-daemon retry, got $result", result is DirectConnectResult.Connected)
+            assertEquals(listOf(true, false), boundDaemonFlags)
+            assertTrue("Attempt 1 daemon timeout must trigger unbind with remove=true", unboundRemovals.any { it.second })
+            assertEquals(DirectActivationChannel.SHIZUKU, directEngine.status.value.channel)
+            assertEquals(2000, directEngine.status.value.capabilities.helperUid)
+            assertFalse(manager.shizukuStatus.value.isActivating)
+            assertNull(manager.shizukuStatus.value.lastError)
+        } finally {
+            manager.close()
+            runningServer?.stop()
+            directEngine.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers for loopback TLS 1.3 pairing server
+    // -------------------------------------------------------------------------
+
+    private fun buildServerSslContext(identity: AdbKeyStore.AdbIdentity): SSLContext {
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setKeyEntry("server", identity.keyPair.private, charArrayOf(), arrayOf(identity.certificate))
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks, charArrayOf())
+        }
+        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        })
+        return SSLContext.getInstance("TLSv1.3").apply {
+            init(kmf.keyManagers, trustAll, SecureRandom())
+        }
+    }
+
+    private fun acceptAndRunPairingServer(
+        serverSocket: SSLServerSocket,
+        expectedPin: String,
+        exportedKey: ByteArray
+    ): ByteArray? {
+        return serverSocket.accept().use { raw ->
+            val ssl = raw as SSLSocket
+            ssl.useClientMode = false
+            ssl.wantClientAuth = true
+            ssl.startHandshake()
+
+            val input = BufferedInputStream(ssl.inputStream)
+            val output = ssl.outputStream
+
+            val pw = expectedPin.toByteArray(Charsets.UTF_8) + exportedKey
+            val bob = Spake2Protocol.Spake2Session(Spake2Protocol.Role.SERVER, pw)
+
+            val clientSpake = AdbTlsClient.readPairingPacket(input, maxPayload = 1024)
+            val bobMsg = bob.generateMessage()
+            output.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_SPAKE2_MSG, bobMsg))
+            output.flush()
+
+            val shared = bob.processPeerMessage(clientSpake.payload)
+            val cipher = Spake2Protocol.Aes128GcmCipher(shared)
+
+            val clientPeerPkt = AdbTlsClient.readPairingPacket(input, maxPayload = 16_384)
+            return@use try {
+                val plainPeer = cipher.decrypt(clientPeerPkt.payload)
+                val ackPeer = Spake2Protocol.buildPeerInfo(
+                    Spake2Protocol.PEER_INFO_TYPE_ADB_DEVICE_GUID,
+                    "device-guid-test"
+                )
+                val encAck = cipher.encrypt(ackPeer)
+                output.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_PEER_INFO, encAck))
+                output.flush()
+                plainPeer
+            } catch (_: AEADBadTagException) {
+                // Simulate adbd closing stream on bad PIN / GCM auth tag failure
+                null
+            }
+        }
+    }
+}

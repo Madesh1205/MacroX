@@ -4,8 +4,10 @@ import android.content.Context
 import com.example.BuildConfig
 import com.example.direct.activation.ShizukuActivationManager
 import com.example.direct.activation.ShizukuStatusSnapshot
+import com.example.direct.activation.WirelessAdbActivationManager
 import com.example.direct.activation.WirelessAdbDiscoveryManager
 import com.example.direct.activation.WirelessAdbDiscoveryState
+import com.example.direct.activation.WirelessPairingNotificationManager
 import com.example.repository.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +18,7 @@ import kotlinx.coroutines.launch
 /**
  * Coordinates all three Direct Mode activation channels (Shizuku, Wireless ADB, USB ADB),
  * automatically connects when `DirectHelperMain` registers over kernel-UID Binder,
- * and keeps Direct Mode status synchronized across ViewModels and FloatingOverlayService.
+ * and manages on-device Android 11+ Wireless Debugging pairing & helper auto-start.
  */
 class DirectEngineCoordinator(
     context: Context,
@@ -28,6 +30,16 @@ class DirectEngineCoordinator(
 
     val shizukuManager = ShizukuActivationManager(appContext, directEngine)
     val wirelessDiscovery = WirelessAdbDiscoveryManager(appContext)
+    val wirelessNotificationManager = WirelessPairingNotificationManager(appContext)
+    val wirelessActivation = WirelessAdbActivationManager(
+        context = appContext,
+        discovery = wirelessDiscovery,
+        directEngine = directEngine,
+        notificationManager = wirelessNotificationManager,
+        onActivatedChannel = { channel ->
+            runCatching { settingsRepository.updateLastDirectActivationChannel(channel) }
+        }
+    )
 
     val engineStatus: StateFlow<DirectEngineStatus> = directEngine.status
     val shizukuStatus: StateFlow<ShizukuStatusSnapshot> = shizukuManager.shizukuStatus
@@ -67,6 +79,45 @@ class DirectEngineCoordinator(
         return result
     }
 
+    fun showWirelessPairingNotification(): Boolean {
+        if (!BuildConfig.DIRECT_MODE_ENABLED) return false
+        return wirelessActivation.showPairingShadeNotification()
+    }
+
+    fun dismissWirelessPairingNotification() {
+        wirelessActivation.dismissPairingNotification()
+    }
+
+    suspend fun pairWirelessAndActivate(
+        pairingCode: String,
+        manualPairingEndpoint: String? = null,
+        manualConnectEndpoint: String? = null,
+        updateNotification: Boolean = false
+    ): DirectConnectResult {
+        if (!BuildConfig.DIRECT_MODE_ENABLED) {
+            return DirectConnectResult.Failed("Direct Mode is disabled in this build.")
+        }
+        return wirelessActivation.pairAndActivate(
+            pairingCode = pairingCode,
+            manualPairingEndpoint = manualPairingEndpoint,
+            manualConnectEndpoint = manualConnectEndpoint,
+            updateNotification = updateNotification
+        )
+    }
+
+    suspend fun reconnectWirelessAndActivate(
+        manualConnectEndpoint: String? = null,
+        updateNotification: Boolean = false
+    ): DirectConnectResult {
+        if (!BuildConfig.DIRECT_MODE_ENABLED) {
+            return DirectConnectResult.Failed("Direct Mode is disabled in this build.")
+        }
+        return wirelessActivation.reconnectAndActivate(
+            manualConnectEndpoint = manualConnectEndpoint,
+            updateNotification = updateNotification
+        )
+    }
+
     suspend fun testConnection(): DirectEngineStatus {
         shizukuManager.refreshStatus()
         return directEngine.getStatus()
@@ -82,6 +133,7 @@ class DirectEngineCoordinator(
 
     fun close() {
         wirelessDiscovery.stopDiscovery()
+        wirelessNotificationManager.dismiss()
         shizukuManager.close()
         directEngine.close()
     }

@@ -10,33 +10,49 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+
+enum class WirelessPairingPhase(val label: String) {
+    IDLE("Ready"),
+    DISCOVERING("Scanning Wi-Fi"),
+    PAIRING("Pairing with Code"),
+    CONNECTING_ADB("Connecting ADB TLS"),
+    LAUNCHING_HELPER("Starting Direct Helper"),
+    ACTIVE("Direct Helper Active"),
+    FAILED("Failed")
+}
 
 data class WirelessAdbDiscoveryState(
     val isSupportedOnDevice: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
     val isScanning: Boolean = false,
     val pairingEndpoint: String? = null,
     val connectEndpoint: String? = null,
+    val isPairedKeyReady: Boolean = false,
+    val phase: WirelessPairingPhase = WirelessPairingPhase.IDLE,
+    val lastError: String? = null,
     val statusNote: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        "Enable Wireless Debugging in Developer Options to auto-discover local ADB endpoints."
+        "Enable Wireless Debugging in Developer Options to auto-discover or pair by 6-digit code."
     } else {
         "Android 10 (API 29) does not support Wireless Debugging pairing. Use Shizuku or USB ADB."
     }
-)
+) {
+    val isBusy: Boolean
+        get() = phase == WirelessPairingPhase.PAIRING ||
+            phase == WirelessPairingPhase.CONNECTING_ADB ||
+            phase == WirelessPairingPhase.LAUNCHING_HELPER
+}
 
 /**
  * Discovers local Android 11+ Wireless Debugging mDNS endpoints (`_adb-tls-pairing._tcp.` and
  * `_adb-tls-connect._tcp.`) via Android's built-in [NsdManager].
  *
- * Uses `registerServiceInfoCallback` on Android 14+ (API 34+) and serializes legacy
- * `resolveService` calls on Android 11–13 to avoid `FAILURE_ALREADY_ACTIVE` races (L3).
- *
- * Important technical transparency:
- * Discovering an mDNS port does NOT authenticate an ADB shell by itself. Actual Wireless ADB
- * activation requires Android's TLS 1.3 + SPAKE2 pairing (`adb pair`) and `adb connect`,
- * supported via MacroX's Windows `MacroX-Direct-Wireless-Activate.bat` toolkit (or Shizuku).
+ * Prioritizes local-device IPv4 addresses when resolving so pairing/connecting targets
+ * the local phone reliably even when multiple Android devices share the same Wi-Fi network.
  */
 class WirelessAdbDiscoveryManager(private val context: Context) {
 
@@ -56,12 +72,31 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
     private var pairingListener: NsdManager.DiscoveryListener? = null
     private var connectListener: NsdManager.DiscoveryListener? = null
 
+    fun setPairedKeyReady(ready: Boolean) {
+        _state.update { it.copy(isPairedKeyReady = ready) }
+    }
+
+    fun updatePhaseState(
+        phase: WirelessPairingPhase,
+        note: String,
+        error: String? = null
+    ) {
+        _state.update {
+            it.copy(
+                phase = phase,
+                statusNote = note,
+                lastError = error
+            )
+        }
+    }
+
     fun startDiscovery() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             _state.update {
                 it.copy(
                     isSupportedOnDevice = false,
                     isScanning = false,
+                    phase = WirelessPairingPhase.IDLE,
                     statusNote = "Android 10 (API 29) does not support Wireless Debugging. Use Shizuku or USB ADB."
                 )
             }
@@ -73,7 +108,9 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
         _state.update {
             it.copy(
                 isScanning = true,
-                statusNote = "Scanning local Wi-Fi for Android Wireless Debugging services..."
+                phase = if (it.isBusy) it.phase else WirelessPairingPhase.DISCOVERING,
+                lastError = null,
+                statusNote = "Scanning Wi-Fi for Android Wireless Debugging pairing & connect endpoints..."
             )
         }
 
@@ -107,7 +144,12 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
             activeInfoCallbacks.clear()
         }
         legacyResolveInFlight.set(false)
-        _state.update { it.copy(isScanning = false) }
+        _state.update {
+            it.copy(
+                isScanning = false,
+                phase = if (it.phase == WirelessPairingPhase.DISCOVERING) WirelessPairingPhase.IDLE else it.phase
+            )
+        }
     }
 
     fun openDeveloperOptions(): Boolean {
@@ -135,7 +177,7 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                 _state.update {
                     it.copy(
                         isScanning = false,
-                        statusNote = "Local mDNS scan could not start (code $errorCode). Ensure Wi-Fi is connected."
+                        statusNote = "Local mDNS scan could not start (code $errorCode). Ensure Wi-Fi is connected or enter IP:port manually."
                     )
                 }
             }
@@ -148,9 +190,9 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                     val cb = object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = Unit
                         override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                            val host = resolved.hostAddresses.firstOrNull()?.hostAddress ?: return
+                            val chosen = selectBestAddress(resolved.hostAddresses) ?: return
                             val port = resolved.port
-                            if (port > 0) recordEndpoint(isPairing, "$host:$port")
+                            if (port > 0) recordEndpoint(isPairing, formatEndpoint(chosen, port))
                         }
 
                         override fun onServiceLost() {
@@ -192,9 +234,9 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
 
                         override fun onServiceResolved(resolved: NsdServiceInfo) {
                             legacyResolveInFlight.set(false)
-                            val host = resolved.host?.hostAddress ?: return
+                            val addr = resolved.host ?: return
                             val port = resolved.port
-                            if (port > 0) recordEndpoint(isPairing, "$host:$port")
+                            if (port > 0) recordEndpoint(isPairing, formatEndpoint(addr, port))
                         }
                     }
                 )
@@ -205,16 +247,38 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
     }
 
     private fun recordEndpoint(isPairing: Boolean, endpoint: String) {
+        val localIps = getLocalDeviceAddresses()
+        val parsedHost = parseHostPort(endpoint)?.first
+        val isLocal = parsedHost != null && (parsedHost in localIps || parsedHost == "127.0.0.1")
+
         _state.update { current ->
+            val existing = if (isPairing) current.pairingEndpoint else current.connectEndpoint
+            val existingHost = existing?.let { parseHostPort(it)?.first }
+            val existingIsLocal = existingHost != null && existingHost in localIps
+            // Never let another device on the LAN overwrite a confirmed local endpoint
+            if (existing != null && existingIsLocal && !isLocal) {
+                return@update current
+            }
+
             if (isPairing) {
                 current.copy(
                     pairingEndpoint = endpoint,
-                    statusNote = "Detected Wireless Debugging pairing endpoint ($endpoint). Pair using official adb pair."
+                    statusNote = if (current.isBusy) {
+                        current.statusNote
+                    } else {
+                        "Pairing popup detected at $endpoint. Enter the 6-digit pairing code to activate."
+                    }
                 )
             } else {
                 current.copy(
                     connectEndpoint = endpoint,
-                    statusNote = "Detected Wireless Debugging connect endpoint ($endpoint). Run MacroX-Direct-Wireless-Activate.bat to activate."
+                    statusNote = if (current.isBusy) {
+                        current.statusNote
+                    } else if (current.isPairedKeyReady) {
+                        "Wireless Debugging ready at $endpoint. Tap Reconnect Direct Helper or pair a new code."
+                    } else {
+                        "Connect endpoint detected ($endpoint). Pair once with a 6-digit code to activate."
+                    }
                 )
             }
         }
@@ -230,5 +294,58 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
     companion object {
         const val SERVICE_TYPE_PAIRING = "_adb-tls-pairing._tcp."
         const val SERVICE_TYPE_CONNECT = "_adb-tls-connect._tcp."
+
+        internal fun selectBestAddress(addresses: List<InetAddress>): InetAddress? {
+            if (addresses.isEmpty()) return null
+            val localIps = getLocalDeviceAddresses()
+            return addresses.firstOrNull { it is Inet4Address && it.hostAddress in localIps }
+                ?: addresses.firstOrNull { it is Inet4Address }
+                ?: addresses.firstOrNull { !it.isLinkLocalAddress }
+                ?: addresses.firstOrNull()
+        }
+
+        internal fun formatEndpoint(address: InetAddress, port: Int): String {
+            val rawHost = address.hostAddress?.substringBefore('%') ?: return "127.0.0.1:$port"
+            return if (rawHost.contains(':') && !rawHost.startsWith('[')) {
+                "[$rawHost]:$port"
+            } else {
+                "$rawHost:$port"
+            }
+        }
+
+        fun parseHostPort(endpoint: String?): Pair<String, Int>? {
+            val trimmed = endpoint?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (trimmed.startsWith('[')) {
+                val closeIdx = trimmed.indexOf(']')
+                if (closeIdx <= 1) return null
+                val host = trimmed.substring(1, closeIdx)
+                val colonIdx = trimmed.indexOf(':', startIndex = closeIdx + 1)
+                if (colonIdx != closeIdx + 1) return null
+                val port = trimmed.substring(colonIdx + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                return host to port
+            }
+            val colonIdx = trimmed.lastIndexOf(':')
+            if (colonIdx <= 0 || colonIdx >= trimmed.length - 1) return null
+            val host = trimmed.substring(0, colonIdx).trim()
+            val port = trimmed.substring(colonIdx + 1).trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            if (host.isEmpty()) return null
+            return host to port
+        }
+
+        fun getLocalDeviceAddresses(): Set<String> {
+            return runCatching {
+                val out = HashSet<String>()
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptySet()
+                while (interfaces.hasMoreElements()) {
+                    val nif = interfaces.nextElement()
+                    val addrs = nif.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        addr.hostAddress?.substringBefore('%')?.let { out.add(it) }
+                    }
+                }
+                out
+            }.getOrDefault(emptySet())
+        }
     }
 }

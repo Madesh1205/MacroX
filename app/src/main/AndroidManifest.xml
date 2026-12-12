@@ -92,6 +92,10 @@
             android:multiprocess="false"
             tools:ignore="ExportedContentProvider" />
 
+        <receiver
+            android:name=".direct.activation.WirelessPairingActionReceiver"
+            android:exported="false" />
+
     </application>
 
 </manifest>

@@ -1,26 +1,36 @@
 package com.example.direct.activation
 
+import android.content.Context
 import android.os.Binder
 import android.os.Parcel
 import android.os.Process
+import androidx.annotation.Keep
 import com.example.direct.DirectCapabilities
 import com.example.direct.helper.AndroidInputManagerSink
 import com.example.direct.helper.DirectHelperServer
 import com.example.direct.helper.DirectTouchInjector
 import com.example.direct.helper.GetEventTouchStreamSource
 import com.example.direct.protocol.DirectIpcProtocol
+import rikka.shizuku.ShizukuApiConstants
 import java.io.File
 
 /**
  * Shizuku UserService entry point running inside a privileged UID 2000 (shell) or UID 0 (root)
  * process spawned by `Shizuku.bindUserService()`.
  *
- * Launches the EXACT same shared [DirectHelperServer], [DirectTouchInjector], and
- * [GetEventTouchStreamSource] as USB ADB and Wireless ADB activation, keeping one unified
- * Direct Helper engine across all three channels.
+ * Supports both Shizuku's `(Context)` constructor and the zero-arg constructor, handles
+ * Shizuku's official `USER_SERVICE_TRANSACTION_destroy` (`16777115`) teardown contract cleanly,
+ * and launches the EXACT same shared [DirectHelperServer], [DirectTouchInjector], and
+ * [GetEventTouchStreamSource] as USB ADB and Wireless ADB activation.
  */
-class ShizukuDirectUserService : Binder() {
+@Keep
+class ShizukuDirectUserService() : Binder() {
 
+    @Keep
+    @Suppress("UNUSED_PARAMETER")
+    constructor(context: Context) : this()
+
+    @Volatile
     private var server: DirectHelperServer? = null
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -59,23 +69,37 @@ class ShizukuDirectUserService : Binder() {
                 return true
             }
 
+            ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy -> {
+                // Shizuku UserServiceManager sends 16777115 using Shizuku's own interface descriptor,
+                // so stop cleanly and return without enforceInterface(INTERFACE_DESCRIPTOR) mismatch.
+                runCatching { data.readInt() }
+                stopSharedHelper()
+                reply?.writeNoException()
+                scheduleProcessExit()
+                return true
+            }
+
             TRANSACTION_DESTROY -> {
                 data.enforceInterface(INTERFACE_DESCRIPTOR)
                 stopSharedHelper()
                 reply?.writeNoException()
-                // M6 FIX: Exit asynchronously AFTER returning from onTransact so the Binder
-                // reply parcel reaches Shizuku client cleanly without DeadObjectException.
-                Thread({
-                    runCatching { Thread.sleep(100L) }
-                    System.exit(0)
-                }, "macrox-shizuku-exit").apply {
-                    isDaemon = true
-                    start()
-                }
+                scheduleProcessExit()
                 return true
             }
         }
         return super.onTransact(code, data, reply, flags)
+    }
+
+    private fun scheduleProcessExit() {
+        // Exit asynchronously AFTER returning from onTransact so the Binder reply parcel
+        // reaches Shizuku client cleanly without DeadObjectException.
+        Thread({
+            runCatching { Thread.sleep(100L) }
+            System.exit(0)
+        }, "macrox-shizuku-exit").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun startSharedHelper(port: Int, token: String): Pair<Int, String> {
@@ -119,7 +143,7 @@ class ShizukuDirectUserService : Binder() {
                 )
             }
 
-            // M1: Try requested port first, fall back to an ephemeral loopback port if occupied
+            // Try requested port first, fall back to an ephemeral loopback port if occupied
             val newServer = buildServer(port)
             val boundPort = try {
                 newServer.start()
@@ -147,5 +171,6 @@ class ShizukuDirectUserService : Binder() {
         const val TRANSACTION_START_HELPER = FIRST_CALL_TRANSACTION + 1
         const val TRANSACTION_STOP_HELPER = FIRST_CALL_TRANSACTION + 2
         const val TRANSACTION_DESTROY = FIRST_CALL_TRANSACTION + 3
+        const val SHIZUKU_TRANSACTION_DESTROY = ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy
     }
 }

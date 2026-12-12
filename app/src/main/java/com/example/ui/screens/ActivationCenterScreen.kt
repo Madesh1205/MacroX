@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -13,49 +14,58 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.direct.DirectActivationChannel
 import com.example.direct.DirectConnectionState
 import com.example.direct.DirectEngineStatus
 import com.example.direct.activation.ShizukuStatusSnapshot
 import com.example.direct.activation.UsbAdbActivationHelper
 import com.example.direct.activation.WirelessAdbDiscoveryState
+import com.example.direct.activation.WirelessPairingPhase
 import com.example.model.AppSettings
 import com.example.ui.components.MacroStatusCard
 import com.example.ui.components.MacroXIcons
@@ -89,6 +99,7 @@ fun ActivationCenterScreen(
     directStatus: DirectEngineStatus,
     shizukuStatus: ShizukuStatusSnapshot,
     wirelessState: WirelessAdbDiscoveryState,
+    notificationsGranted: Boolean = true,
     settings: AppSettings,
     onBack: () -> Unit,
     onActivateShizuku: () -> Unit,
@@ -97,6 +108,9 @@ fun ActivationCenterScreen(
     onStartWirelessDiscovery: () -> Unit,
     onStopWirelessDiscovery: () -> Unit,
     onOpenDeveloperOptions: () -> Unit,
+    onStartPairingNotification: () -> Unit = {},
+    onPairWirelessCode: (code: String, manualPairingEndpoint: String?, manualConnectEndpoint: String?) -> Unit = { _, _, _ -> },
+    onReconnectWireless: (manualConnectEndpoint: String?) -> Unit = {},
     onTestConnection: () -> Unit,
     onStopHelper: () -> Unit,
     onSetPreferDirectMode: (Boolean) -> Unit,
@@ -104,7 +118,7 @@ fun ActivationCenterScreen(
     onCopiedMessage: (String) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
-    var selectedTab by remember(directStatus.channel, settings.lastDirectActivationChannel) {
+    var selectedTab by rememberSaveable(directStatus.channel, settings.lastDirectActivationChannel) {
         mutableStateOf(
             when (
                 if (directStatus.isActive) directStatus.channel else settings.lastDirectActivationChannel
@@ -116,9 +130,21 @@ fun ActivationCenterScreen(
         )
     }
 
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == ActivationChannelTab.WIRELESS_ADB &&
+            wirelessState.isSupportedOnDevice &&
+            !wirelessState.isScanning &&
+            !wirelessState.isBusy
+        ) {
+            onStartWirelessDiscovery()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
-            onStopWirelessDiscovery()
+            if (!wirelessState.isBusy) {
+                onStopWirelessDiscovery()
+            }
         }
     }
 
@@ -323,10 +349,15 @@ fun ActivationCenterScreen(
 
                     ActivationChannelTab.WIRELESS_ADB -> WirelessAdbChannelCard(
                         wirelessState = wirelessState,
+                        notificationsGranted = notificationsGranted,
+                        isDirectActive = directStatus.isActive && directStatus.channel == DirectActivationChannel.WIRELESS_ADB,
                         onOpenDeveloperOptions = onOpenDeveloperOptions,
+                        onStartPairingNotification = onStartPairingNotification,
                         onToggleScan = {
                             if (wirelessState.isScanning) onStopWirelessDiscovery() else onStartWirelessDiscovery()
                         },
+                        onPairCodeSubmit = onPairWirelessCode,
+                        onReconnect = onReconnectWireless,
                         onCopyCommand = { cmd ->
                             clipboard.setText(AnnotatedString(cmd))
                             onCopiedMessage("Wireless ADB command")
@@ -450,6 +481,52 @@ private fun ShizukuChannelCard(
             color = if (shizukuStatus.isReadyToActivate) StatusSuccess else TextSecondary
         )
 
+        AnimatedVisibility(visible = shizukuStatus.isActivating && shizukuStatus.activationStage != null) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = PurpleSubtle.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, ElectricPurple.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = BrightPurple
+                    )
+                    Text(
+                        text = shizukuStatus.activationStage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = !shizukuStatus.isActivating && shizukuStatus.lastError != null) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = StatusError.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, StatusError.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+            ) {
+                Text(
+                    text = shizukuStatus.lastError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StatusError,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
         Spacer(Modifier.height(14.dp))
 
         when {
@@ -483,8 +560,14 @@ private fun ShizukuChannelCard(
             }
             else -> {
                 PrimaryPurpleButton(
-                    text = if (isDirectActive) "Re-Sync Shizuku Direct Helper" else "Activate Direct Mode via Shizuku",
+                    text = when {
+                        shizukuStatus.isActivating -> "Connecting Shizuku Helper..."
+                        shizukuStatus.lastError != null -> "Retry Shizuku Activation"
+                        isDirectActive -> "Re-Sync Shizuku Direct Helper"
+                        else -> "Activate Direct Mode via Shizuku"
+                    },
                     icon = Icons.Default.PlayArrow,
+                    enabled = !shizukuStatus.isActivating,
                     onClick = onActivate,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -498,97 +581,354 @@ private fun ShizukuChannelCard(
 @Composable
 private fun WirelessAdbChannelCard(
     wirelessState: WirelessAdbDiscoveryState,
+    notificationsGranted: Boolean,
+    isDirectActive: Boolean,
     onOpenDeveloperOptions: () -> Unit,
+    onStartPairingNotification: () -> Unit,
     onToggleScan: () -> Unit,
+    onPairCodeSubmit: (code: String, manualPairingEndpoint: String?, manualConnectEndpoint: String?) -> Unit,
+    onReconnect: (manualConnectEndpoint: String?) -> Unit,
     onCopyCommand: (String) -> Unit
 ) {
     val manualCommand = remember { UsbAdbActivationHelper.buildManualAdbLaunchCommand() }
+    var pairingCode by rememberSaveable { mutableStateOf("") }
+    var showManualEndpoints by rememberSaveable { mutableStateOf(false) }
+    var manualPairingEndpoint by rememberSaveable { mutableStateOf("") }
+    var manualConnectEndpoint by rememberSaveable { mutableStateOf("") }
+    var showPcFallback by rememberSaveable { mutableStateOf(false) }
 
-    MacroStatusCard(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = "Wireless Debugging (Android 11+)",
-            style = MaterialTheme.typography.titleMedium,
-            color = TextPrimary
-        )
-        Spacer(Modifier.height(4.dp))
+    MacroStatusCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("wireless_pairing_code_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Wireless Debugging (Android 11+)",
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            if (wirelessState.isPairedKeyReady) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = StatusSuccess.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = "PAIRED KEY READY",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = StatusSuccess,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
         Text(
             text = wirelessState.statusNote,
             style = MaterialTheme.typography.bodySmall,
-            color = if (wirelessState.isSupportedOnDevice) TextSecondary else StatusWarning
+            color = when {
+                !wirelessState.isSupportedOnDevice -> StatusWarning
+                wirelessState.phase == WirelessPairingPhase.FAILED -> StatusError
+                isDirectActive || wirelessState.phase == WirelessPairingPhase.ACTIVE -> StatusSuccess
+                else -> TextSecondary
+            }
         )
 
-        Spacer(Modifier.height(12.dp))
-
-        if (wirelessState.pairingEndpoint != null || wirelessState.connectEndpoint != null) {
+        AnimatedVisibility(visible = wirelessState.isBusy) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = SurfaceSecondary,
-                border = BorderStroke(1.dp, ElectricPurple.copy(alpha = 0.5f)),
-                modifier = Modifier.fillMaxWidth()
+                color = PurpleSubtle.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, ElectricPurple.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    wirelessState.pairingEndpoint?.let {
-                        Text(
-                            text = "Pairing mDNS: $it",
-                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = BrightPurple
-                        )
-                    }
-                    wirelessState.connectEndpoint?.let {
-                        Text(
-                            text = "Connect mDNS: $it",
-                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = StatusSuccess
-                        )
-                    }
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = BrightPurple
+                    )
+                    Text(
+                        text = "${wirelessState.phase.label}...",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = TextPrimary
+                    )
                 }
             }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            PrimaryPurpleButton(
-                text = "Developer Options",
-                icon = Icons.Default.Settings,
-                onClick = onOpenDeveloperOptions,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("activate_open_dev_options_button")
-            )
-            SecondaryButton(
-                text = if (wirelessState.isScanning) "Stop Scan" else "Scan Wi-Fi",
-                icon = Icons.Default.Refresh,
-                enabled = wirelessState.isSupportedOnDevice,
-                accentColor = BrightPurple,
-                borderColor = ElectricPurple.copy(alpha = 0.55f),
-                onClick = onToggleScan,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(50.dp)
-                    .testTag("activate_wireless_scan_button")
-            )
         }
 
         Spacer(Modifier.height(12.dp))
-        Text(
-            text = "How Wireless ADB authenticates:\n" +
-                "1. Enable Wireless Debugging in Developer Options on the same Wi-Fi network as your PC.\n" +
-                "2. Run MacroX-Direct-Wireless-Activate.bat on Windows (handles TLS pairing via adb pair + adb connect).\n" +
-                "3. Once connected over ADB, Direct Helper registers with MacroX automatically — or use Shizuku for 100% phone-only wireless pairing.",
-            style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary
-        )
+
+        // Detected endpoints readout
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = SurfaceSecondary,
+            border = BorderStroke(
+                1.dp,
+                if (wirelessState.pairingEndpoint != null || wirelessState.connectEndpoint != null) {
+                    ElectricPurple.copy(alpha = 0.5f)
+                } else {
+                    SurfaceDivider
+                }
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Pairing IP:Port: ${wirelessState.pairingEndpoint ?: "Waiting for 'Pair with pairing code' popup..."}",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = if (wirelessState.pairingEndpoint != null) BrightPurple else TextMuted
+                )
+                Text(
+                    text = "Connect IP:Port: ${wirelessState.connectEndpoint ?: "Waiting for Wireless Debugging toggle..."}",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = if (wirelessState.connectEndpoint != null) StatusSuccess else TextMuted
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // 1. Recommended Shade Notification + Developer Options button
+        if (wirelessState.isSupportedOnDevice) {
+            PrimaryPurpleButton(
+                text = if (notificationsGranted) {
+                    "Show Pairing Notification & Open Settings"
+                } else {
+                    "Allow Notifications & Open Pairing Setup"
+                },
+                icon = Icons.Default.Notifications,
+                enabled = !wirelessState.isBusy,
+                onClick = onStartPairingNotification,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("activate_wireless_notification_button")
+            )
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Leaving Settings changes the 6-digit code. Keep 'Pair device with pairing code' open, pull down the notification shade, and enter the code right inside MacroX's notification.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SecondaryButton(
+                    text = "Developer Options",
+                    icon = Icons.Default.Settings,
+                    accentColor = BrightPurple,
+                    borderColor = ElectricPurple.copy(alpha = 0.55f),
+                    onClick = onOpenDeveloperOptions,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("activate_open_dev_options_button")
+                )
+                SecondaryButton(
+                    text = if (wirelessState.isScanning) "Stop Scan" else "Scan Wi-Fi",
+                    icon = Icons.Default.Refresh,
+                    enabled = wirelessState.isSupportedOnDevice && !wirelessState.isBusy,
+                    accentColor = BrightPurple,
+                    borderColor = ElectricPurple.copy(alpha = 0.55f),
+                    onClick = onToggleScan,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("activate_wireless_scan_button")
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            HorizontalDivider(color = SurfaceDivider)
+            Spacer(Modifier.height(14.dp))
+
+            // 2. In-App 6-Digit Pairing Card
+            Text(
+                text = "Or Enter 6-Digit Pairing Code Here",
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary
+            )
+            Spacer(Modifier.height(8.dp))
+
+            OutlinedTextField(
+                value = pairingCode,
+                onValueChange = { input ->
+                    val filtered = input.filter { it.isDigit() }.take(6)
+                    pairingCode = filtered
+                },
+                label = { Text("6-digit Wireless Debugging code") },
+                placeholder = { Text("e.g. 482913") },
+                singleLine = true,
+                enabled = !wirelessState.isBusy,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                textStyle = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    letterSpacing = 4.sp,
+                    color = TextPrimary
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ElectricPurple,
+                    unfocusedBorderColor = SurfaceDivider,
+                    focusedLabelColor = BrightPurple,
+                    unfocusedLabelColor = TextSecondary,
+                    cursorColor = BrightPurple
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wireless_pairing_code_input")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = { showManualEndpoints = !showManualEndpoints },
+                    modifier = Modifier.testTag("wireless_manual_endpoint_toggle")
+                ) {
+                    Text(
+                        text = if (showManualEndpoints) "Hide Manual IP:Port" else "Enter IP:Port Manually",
+                        color = BrightPurple
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = showManualEndpoints) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(bottom = 10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = manualPairingEndpoint,
+                        onValueChange = { manualPairingEndpoint = it },
+                        label = { Text("Pairing IP:Port (optional override)") },
+                        placeholder = { Text("e.g. 192.168.1.25:37421") },
+                        singleLine = true,
+                        enabled = !wirelessState.isBusy,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = TextPrimary
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricPurple,
+                            unfocusedBorderColor = SurfaceDivider,
+                            focusedLabelColor = BrightPurple,
+                            unfocusedLabelColor = TextSecondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("wireless_manual_pairing_input")
+                    )
+                    OutlinedTextField(
+                        value = manualConnectEndpoint,
+                        onValueChange = { manualConnectEndpoint = it },
+                        label = { Text("Connect IP:Port (optional override)") },
+                        placeholder = { Text("e.g. 192.168.1.25:41835") },
+                        singleLine = true,
+                        enabled = !wirelessState.isBusy,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = TextPrimary
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricPurple,
+                            unfocusedBorderColor = SurfaceDivider,
+                            focusedLabelColor = BrightPurple,
+                            unfocusedLabelColor = TextSecondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("wireless_manual_connect_input")
+                    )
+                }
+            }
+
+            PrimaryPurpleButton(
+                text = if (wirelessState.isBusy) {
+                    wirelessState.phase.label + "..."
+                } else {
+                    "Pair & Start Direct Helper"
+                },
+                icon = Icons.Default.PlayArrow,
+                enabled = pairingCode.length == 6 && !wirelessState.isBusy,
+                onClick = {
+                    onPairCodeSubmit(
+                        pairingCode,
+                        manualPairingEndpoint.trim().ifEmpty { null },
+                        manualConnectEndpoint.trim().ifEmpty { null }
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wireless_pair_activate_button")
+            )
+
+            // 3. One-tap Reconnect if already paired
+            if (wirelessState.isPairedKeyReady) {
+                Spacer(Modifier.height(10.dp))
+                SecondaryButton(
+                    text = if (isDirectActive) "Re-Sync Wireless Direct Helper" else "Reconnect Direct Helper (Already Paired)",
+                    icon = Icons.Default.Refresh,
+                    enabled = !wirelessState.isBusy,
+                    accentColor = StatusSuccess,
+                    borderColor = StatusSuccess.copy(alpha = 0.55f),
+                    onClick = {
+                        onReconnect(manualConnectEndpoint.trim().ifEmpty { null })
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("wireless_reconnect_button")
+                )
+            }
+        }
 
         Spacer(Modifier.height(10.dp))
-        CommandBox(
-            label = "Manual Wireless/USB ADB Command (after adb connect)",
-            command = manualCommand,
-            copyTestTag = "copy_wireless_adb_command_button",
-            onCopy = { onCopyCommand(manualCommand) }
-        )
+        TextButton(
+            onClick = { showPcFallback = !showPcFallback },
+            modifier = Modifier.testTag("wireless_pc_fallback_toggle")
+        ) {
+            Text(
+                text = if (showPcFallback) "Hide PC ADB Fallback Command" else "Advanced: PC / Manual ADB Command",
+                color = TextSecondary
+            )
+        }
+
+        AnimatedVisibility(visible = showPcFallback) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "If you prefer activating from a Windows PC instead of on-phone pairing, run MacroX-Direct-Wireless-Activate.bat or the manual command below after adb connect.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                CommandBox(
+                    label = "Manual Wireless/USB ADB Command",
+                    command = manualCommand,
+                    copyTestTag = "copy_wireless_adb_command_button",
+                    onCopy = { onCopyCommand(manualCommand) }
+                )
+            }
+        }
     }
 }
 

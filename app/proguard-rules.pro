@@ -11,6 +11,7 @@
 # 2. Direct Mode Shizuku UserService instantiated by reflection inside Shizuku process
 -keep class com.example.direct.activation.ShizukuDirectUserService {
     public <init>();
+    public <init>(android.content.Context);
     *;
 }
 

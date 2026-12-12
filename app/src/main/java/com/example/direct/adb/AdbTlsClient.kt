@@ -1,0 +1,634 @@
+package com.example.direct.adb
+
+import android.annotation.SuppressLint
+import android.net.ssl.SSLSockets
+import android.os.Build
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.crypto.AEADBadTagException
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+sealed class AdbPairResult {
+    data object Paired : AdbPairResult()
+    data class Failed(val reason: String, val isBadCode: Boolean = false) : AdbPairResult()
+}
+
+sealed class AdbLaunchResult {
+    data object Launched : AdbLaunchResult()
+    data class Failed(val reason: String, val authRejected: Boolean = false) : AdbLaunchResult()
+}
+
+/**
+ * Pure-Kotlin TLS 1.3 Wireless Debugging pairing (`_adb-tls-pairing._tcp.`) and
+ * ADB over TLS (`_adb-tls-connect._tcp.` `STLS` + `shell,v2`) launcher.
+ */
+class AdbTlsClient(
+    private val keyExportFn: (SSLSocket, String, Int) -> ByteArray? = { sock, label, len ->
+        exportTlsKeyingMaterial(sock, label, len)
+    }
+) {
+
+    fun pair(
+        host: String,
+        port: Int,
+        pairingCode: String,
+        identity: AdbKeyStore.AdbIdentity,
+        timeoutMs: Int = 10_000
+    ): AdbPairResult {
+        val cleanCode = pairingCode.trim()
+        if (!cleanCode.matches(Regex("^\\d{6}$"))) {
+            return AdbPairResult.Failed("Enter a valid 6-digit Wireless Debugging pairing code.")
+        }
+        if (port !in 1..65535) {
+            return AdbPairResult.Failed("Invalid Wireless Debugging pairing port ($port).")
+        }
+
+        val sslContext = buildPairingSslContext(identity)
+        var rawSocket: Socket? = null
+        var sslSocket: SSLSocket? = null
+        return try {
+            rawSocket = Socket().apply {
+                tcpNoDelay = true
+                connect(InetSocketAddress(host, port), timeoutMs)
+                soTimeout = timeoutMs
+            }
+            sslSocket = (sslContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
+                enabledProtocols = arrayOf("TLSv1.3")
+                soTimeout = timeoutMs
+                startHandshake()
+            }
+
+            val exportedKey = keyExportFn(
+                sslSocket,
+                Spake2Protocol.EXPORTED_KEY_LABEL,
+                Spake2Protocol.EXPORTED_KEY_SIZE
+            ) ?: return AdbPairResult.Failed(
+                "Device TLS stack did not export pairing keying material."
+            )
+
+            val codeBytes = cleanCode.toByteArray(Charsets.UTF_8)
+            val password = ByteArray(codeBytes.size + exportedKey.size)
+            System.arraycopy(codeBytes, 0, password, 0, codeBytes.size)
+            System.arraycopy(exportedKey, 0, password, codeBytes.size, exportedKey.size)
+
+            val spake = Spake2Protocol.Spake2Session(Spake2Protocol.Role.CLIENT, password)
+            val mySpakeMsg = spake.generateMessage()
+
+            val out = sslSocket.outputStream
+            val input = BufferedInputStream(sslSocket.inputStream)
+
+            // 1. Exchange SPAKE2 messages
+            out.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_SPAKE2_MSG, mySpakeMsg))
+            out.flush()
+
+            val serverSpakePacket = readPairingPacket(input, maxPayload = 1024)
+            if (serverSpakePacket.type != Spake2Protocol.PACKET_TYPE_SPAKE2_MSG || serverSpakePacket.payload.size != 32) {
+                return AdbPairResult.Failed("Unexpected SPAKE2 response from device.")
+            }
+
+            val sharedSecret = spake.processPeerMessage(serverSpakePacket.payload)
+            val cipher = Spake2Protocol.Aes128GcmCipher(sharedSecret)
+
+            // 2. Exchange encrypted PeerInfo (client ADB RSA key -> server device GUID)
+            val clientPeerInfo = Spake2Protocol.buildPeerInfo(
+                Spake2Protocol.PEER_INFO_TYPE_ADB_RSA_PUB_KEY,
+                identity.adbPublicKeyLine
+            )
+            val encryptedClientPeer = cipher.encrypt(clientPeerInfo)
+            out.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_PEER_INFO, encryptedClientPeer))
+            out.flush()
+
+            val serverPeerPacket = readPairingPacket(input, maxPayload = 16_384)
+            if (serverPeerPacket.type != Spake2Protocol.PACKET_TYPE_PEER_INFO) {
+                return AdbPairResult.Failed("Device aborted pairing before confirming identity.")
+            }
+
+            val decryptedServerPeer = try {
+                cipher.decrypt(serverPeerPacket.payload)
+            } catch (_: AEADBadTagException) {
+                return AdbPairResult.Failed(
+                    reason = "Pairing code was rejected. Double-check the 6-digit code shown on Wireless Debugging.",
+                    isBadCode = true
+                )
+            }
+
+            if (decryptedServerPeer.size != Spake2Protocol.PEER_INFO_TOTAL_SIZE) {
+                return AdbPairResult.Failed("Malformed PeerInfo confirmation from device.")
+            }
+
+            AdbPairResult.Paired
+        } catch (e: AEADBadTagException) {
+            AdbPairResult.Failed(
+                reason = "Pairing code was rejected (${e.message ?: "GCM tag mismatch"}).",
+                isBadCode = true
+            )
+        } catch (e: EOFException) {
+            AdbPairResult.Failed(
+                reason = "Pairing closed by device. Make sure the 6-digit pairing popup is still open and matches the code.",
+                isBadCode = true
+            )
+        } catch (e: Throwable) {
+            AdbPairResult.Failed("Wireless pairing failed: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            runCatching { sslSocket?.close() }
+            runCatching { rawSocket?.close() }
+        }
+    }
+
+    fun launchDirectHelper(
+        host: String,
+        port: Int,
+        identity: AdbKeyStore.AdbIdentity,
+        appPackage: String,
+        helperClass: String,
+        processTag: String,
+        ipcPort: Int,
+        sessionToken: String,
+        timeoutMs: Int = 10_000
+    ): AdbLaunchResult {
+        if (port !in 1..65535) {
+            return AdbLaunchResult.Failed("Invalid Wireless ADB connect port ($port).")
+        }
+
+        val rawSocket = Socket()
+        var sslSocket: SSLSocket? = null
+        return try {
+            rawSocket.tcpNoDelay = true
+            rawSocket.connect(InetSocketAddress(host, port), timeoutMs)
+            rawSocket.soTimeout = timeoutMs
+
+            var inStream: InputStream = BufferedInputStream(rawSocket.inputStream)
+            var outStream: OutputStream = rawSocket.outputStream
+
+            // 1. Send initial ADB CNXN banner
+            writeAdbPacket(
+                outStream,
+                AdbPacket(
+                    command = CMD_CNXN,
+                    arg0 = A_VERSION,
+                    arg1 = MAX_PAYLOAD,
+                    data = "host::features=shell_v2,cmd,stat_v2\u0000".toByteArray(Charsets.UTF_8)
+                )
+            )
+
+            // 2. Expect STLS (Android 11+ Wireless ADB TLS) or AUTH / CNXN
+            var firstReply = readAdbPacket(inStream)
+            if (firstReply.command == CMD_STLS) {
+                writeAdbPacket(
+                    outStream,
+                    AdbPacket(
+                        command = CMD_STLS,
+                        arg0 = firstReply.arg0,
+                        arg1 = 0,
+                        data = ByteArray(0)
+                    )
+                )
+                val tlsCtx = buildPairingSslContext(identity)
+                val wrapped = (tlsCtx.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
+                    enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
+                    soTimeout = timeoutMs
+                    startHandshake()
+                }
+                sslSocket = wrapped
+                inStream = BufferedInputStream(wrapped.inputStream)
+                outStream = wrapped.outputStream
+                firstReply = readAdbPacket(inStream)
+            }
+
+            // Handle optional RSA AUTH fallback if adbd didn't skip AUTH via mTLS client cert
+            var sentPubKey = false
+            var packet = firstReply
+            while (packet.command == CMD_AUTH) {
+                when (packet.arg0) {
+                    AUTH_TOKEN -> {
+                        if (!sentPubKey) {
+                            val sig = identity.signAdbAuthToken(packet.data)
+                            writeAdbPacket(outStream, AdbPacket(CMD_AUTH, AUTH_SIGNATURE, 0, sig))
+                            sentPubKey = true
+                        } else {
+                            val pub = "${identity.adbPublicKeyLine}\u0000".toByteArray(Charsets.UTF_8)
+                            writeAdbPacket(outStream, AdbPacket(CMD_AUTH, AUTH_RSAPUBLICKEY, 0, pub))
+                        }
+                        packet = readAdbPacket(inStream)
+                    }
+                    else -> break
+                }
+            }
+
+            if (packet.command != CMD_CNXN) {
+                return AdbLaunchResult.Failed(
+                    reason = "Device did not accept Wireless ADB connection (expected CNXN). Ensure device is paired first.",
+                    authRejected = true
+                )
+            }
+
+            // 3. Execute POSIX shell launcher via shell,v2 (with legacy shell: fallback)
+            val shellScript = buildHelperLaunchScript(
+                appPackage = appPackage,
+                helperClass = helperClass,
+                processTag = processTag,
+                ipcPort = ipcPort
+            )
+            val v2Outcome = runShellV2Command(inStream, outStream, shellScript, sessionToken)
+            if (v2Outcome.tryLegacyFallback) {
+                runLegacyShellCommand(inStream, outStream, shellScript, sessionToken)
+            } else {
+                v2Outcome.result
+            }
+        } catch (e: EOFException) {
+            AdbLaunchResult.Failed(
+                reason = "Wireless ADB connection closed by device. Re-pair with a fresh 6-digit code if authorization expired.",
+                authRejected = true
+            )
+        } catch (e: Throwable) {
+            AdbLaunchResult.Failed("Wireless ADB shell launch failed: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            runCatching { sslSocket?.close() }
+            runCatching { rawSocket.close() }
+        }
+    }
+
+    private data class ShellAttempt(
+        val result: AdbLaunchResult,
+        val tryLegacyFallback: Boolean = false
+    )
+
+    private fun runShellV2Command(
+        inStream: InputStream,
+        outStream: OutputStream,
+        shellScript: String,
+        sessionToken: String
+    ): ShellAttempt {
+        val localId = 1
+        writeAdbPacket(
+            outStream,
+            AdbPacket(
+                command = CMD_OPEN,
+                arg0 = localId,
+                arg1 = 0,
+                data = "shell,v2,TERM=dumb:$shellScript\u0000".toByteArray(Charsets.UTF_8)
+            )
+        )
+
+        var remoteId = 0
+        while (true) {
+            val pkt = readAdbPacket(inStream)
+            when (pkt.command) {
+                CMD_OKAY -> {
+                    if (pkt.arg1 == localId) {
+                        remoteId = pkt.arg0
+                        break
+                    }
+                }
+                CMD_CLSE -> {
+                    return ShellAttempt(
+                        result = AdbLaunchResult.Failed("shell,v2 rejected by adbd."),
+                        tryLegacyFallback = true
+                    )
+                }
+            }
+        }
+
+        // Send 256-bit token over shell,v2 STDIN (id = 0)
+        val stdinBytes = "$sessionToken\n".toByteArray(Charsets.UTF_8)
+        writeAdbPacket(
+            outStream,
+            AdbPacket(
+                command = CMD_WRTE,
+                arg0 = localId,
+                arg1 = remoteId,
+                data = encodeShellV2Frame(SHELL_V2_ID_STDIN, stdinBytes)
+            )
+        )
+
+        val outputText = StringBuilder()
+        val frameBuffer = ByteArrayOutputStream()
+        while (true) {
+            val pkt = readAdbPacket(inStream)
+            when (pkt.command) {
+                CMD_WRTE -> {
+                    if (pkt.arg1 == localId) {
+                        writeAdbPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                        frameBuffer.write(pkt.data)
+                        val parsed = drainShellV2Frames(frameBuffer)
+                        outputText.append(parsed.textOutput)
+                        val outStr = outputText.toString()
+                        if (outStr.contains(LAUNCH_MISSING_APK_MARKER)) {
+                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            return ShellAttempt(AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path."))
+                        }
+                        if (outStr.contains(LAUNCH_OK_MARKER)) {
+                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            return ShellAttempt(AdbLaunchResult.Launched)
+                        }
+                        if (parsed.exitCode != null) {
+                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            return if (parsed.exitCode == 0) {
+                                ShellAttempt(AdbLaunchResult.Launched)
+                            } else {
+                                ShellAttempt(AdbLaunchResult.Failed("Shell exited (${parsed.exitCode}): ${outStr.trim().take(160)}"))
+                            }
+                        }
+                    }
+                }
+                CMD_CLSE -> {
+                    val outStr = outputText.toString()
+                    return if (outStr.contains(LAUNCH_OK_MARKER)) {
+                        ShellAttempt(AdbLaunchResult.Launched)
+                    } else {
+                        ShellAttempt(AdbLaunchResult.Failed("Wireless ADB shell closed before helper launched."))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun runLegacyShellCommand(
+        inStream: InputStream,
+        outStream: OutputStream,
+        shellScript: String,
+        sessionToken: String
+    ): AdbLaunchResult {
+        val localId = 2
+        writeAdbPacket(
+            outStream,
+            AdbPacket(
+                command = CMD_OPEN,
+                arg0 = localId,
+                arg1 = 0,
+                data = "shell:$shellScript\u0000".toByteArray(Charsets.UTF_8)
+            )
+        )
+
+        var remoteId = 0
+        while (true) {
+            val pkt = readAdbPacket(inStream)
+            when (pkt.command) {
+                CMD_OKAY -> if (pkt.arg1 == localId) {
+                    remoteId = pkt.arg0
+                    break
+                }
+                CMD_CLSE -> return AdbLaunchResult.Failed("Device refused ADB shell stream.")
+            }
+        }
+
+        writeAdbPacket(
+            outStream,
+            AdbPacket(
+                command = CMD_WRTE,
+                arg0 = localId,
+                arg1 = remoteId,
+                data = "$sessionToken\n".toByteArray(Charsets.UTF_8)
+            )
+        )
+
+        val outputText = StringBuilder()
+        while (true) {
+            val pkt = readAdbPacket(inStream)
+            when (pkt.command) {
+                CMD_WRTE -> if (pkt.arg1 == localId) {
+                    writeAdbPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                    outputText.append(String(pkt.data, Charsets.UTF_8))
+                    val outStr = outputText.toString()
+                    if (outStr.contains(LAUNCH_MISSING_APK_MARKER)) {
+                        writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                        return AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path.")
+                    }
+                    if (outStr.contains(LAUNCH_OK_MARKER)) {
+                        writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                        return AdbLaunchResult.Launched
+                    }
+                }
+                CMD_CLSE -> {
+                    val outStr = outputText.toString()
+                    return if (outStr.contains(LAUNCH_OK_MARKER)) {
+                        AdbLaunchResult.Launched
+                    } else {
+                        AdbLaunchResult.Failed("ADB shell closed: ${outStr.trim().ifEmpty { "no helper output" }.take(160)}")
+                    }
+                }
+            }
+        }
+    }
+
+    internal data class AdbPacket(
+        val command: Int,
+        val arg0: Int,
+        val arg1: Int,
+        val data: ByteArray
+    )
+
+    internal data class PairingPacket(
+        val version: Byte,
+        val type: Byte,
+        val payload: ByteArray
+    )
+
+    private data class ParsedShellV2Frames(
+        val textOutput: String,
+        val exitCode: Int?
+    )
+
+    companion object {
+        const val CMD_SYNC = 0x434e5953
+        const val CMD_CNXN = 0x4e584e43
+        const val CMD_AUTH = 0x48545541
+        const val CMD_OPEN = 0x4e45504f
+        const val CMD_OKAY = 0x59414b4f
+        const val CMD_CLSE = 0x45534c43
+        const val CMD_WRTE = 0x45545257
+        const val CMD_STLS = 0x534c5453
+
+        const val A_VERSION = 0x01000001
+        const val MAX_PAYLOAD = 1024 * 1024
+
+        const val AUTH_TOKEN = 1
+        const val AUTH_SIGNATURE = 2
+        const val AUTH_RSAPUBLICKEY = 3
+
+        private const val SHELL_V2_ID_STDIN: Byte = 0
+        private const val SHELL_V2_ID_STDOUT: Byte = 1
+        private const val SHELL_V2_ID_STDERR: Byte = 2
+        private const val SHELL_V2_ID_EXIT: Byte = 3
+
+        const val LAUNCH_OK_MARKER = "MACROX_HELPER_LAUNCHED"
+        const val LAUNCH_MISSING_APK_MARKER = "MACROX_APK_MISSING"
+
+        internal fun buildHelperLaunchScript(
+            appPackage: String,
+            helperClass: String,
+            processTag: String,
+            ipcPort: Int
+        ): String {
+            return "APK=\$(pm path $appPackage | grep -m1 base.apk | cut -d: -f2); " +
+                "[ -n \"\$APK\" ] || APK=\$(pm path $appPackage | head -n 1 | cut -d: -f2); " +
+                "[ -n \"\$APK\" ] || { echo $LAUNCH_MISSING_APK_MARKER; exit 4; }; " +
+                "IFS= read -r MACROX_TOK; " +
+                "pkill -f $processTag >/dev/null 2>&1 || true; " +
+                "printf '%s\\n' \"\$MACROX_TOK\" | nohup env CLASSPATH=\"\$APK\" app_process /system/bin " +
+                "--nice-name=$processTag $helperClass " +
+                "--daemon --bind 127.0.0.1 --port $ipcPort --stdin-auth --channel WIRELESS_ADB " +
+                ">/dev/null 2>&1 & " +
+                "echo $LAUNCH_OK_MARKER"
+        }
+
+        internal fun encodeShellV2Frame(id: Byte, payload: ByteArray): ByteArray {
+            val buf = ByteBuffer.allocate(5 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put(id)
+            buf.putInt(payload.size)
+            buf.put(payload)
+            return buf.array()
+        }
+
+        private fun drainShellV2Frames(buffer: ByteArrayOutputStream): ParsedShellV2Frames {
+            val raw = buffer.toByteArray()
+            var offset = 0
+            val text = StringBuilder()
+            var exitCode: Int? = null
+            while (raw.size - offset >= 5) {
+                val id = raw[offset]
+                val len = ByteBuffer.wrap(raw, offset + 1, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                if (len < 0 || raw.size - offset - 5 < len) break
+                val payloadStart = offset + 5
+                when (id) {
+                    SHELL_V2_ID_STDOUT, SHELL_V2_ID_STDERR -> {
+                        text.append(String(raw, payloadStart, len, Charsets.UTF_8))
+                    }
+                    SHELL_V2_ID_EXIT -> {
+                        if (len >= 1) {
+                            exitCode = raw[payloadStart].toInt() and 0xFF
+                        }
+                    }
+                }
+                offset += 5 + len
+            }
+            if (offset > 0) {
+                buffer.reset()
+                if (offset < raw.size) {
+                    buffer.write(raw, offset, raw.size - offset)
+                }
+            }
+            return ParsedShellV2Frames(text.toString(), exitCode)
+        }
+
+        internal fun writeAdbPacket(out: OutputStream, packet: AdbPacket) {
+            var sum = 0
+            for (b in packet.data) {
+                sum += b.toInt() and 0xFF
+            }
+            val hdr = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            hdr.putInt(packet.command)
+            hdr.putInt(packet.arg0)
+            hdr.putInt(packet.arg1)
+            hdr.putInt(packet.data.size)
+            hdr.putInt(sum)
+            hdr.putInt(packet.command xor -1)
+            out.write(hdr.array())
+            if (packet.data.isNotEmpty()) {
+                out.write(packet.data)
+            }
+            out.flush()
+        }
+
+        internal fun readAdbPacket(input: InputStream): AdbPacket {
+            val hdrBytes = readFully(input, 24)
+            val hdr = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val cmd = hdr.int
+            val arg0 = hdr.int
+            val arg1 = hdr.int
+            val len = hdr.int
+            hdr.int // checksum
+            val magic = hdr.int
+            if (magic != (cmd xor -1)) {
+                throw IllegalStateException("Corrupt ADB packet magic.")
+            }
+            if (len < 0 || len > MAX_PAYLOAD * 2) {
+                throw IllegalStateException("Invalid ADB packet payload length: $len")
+            }
+            val data = if (len > 0) readFully(input, len) else ByteArray(0)
+            return AdbPacket(cmd, arg0, arg1, data)
+        }
+
+        internal fun readPairingPacket(input: InputStream, maxPayload: Int): PairingPacket {
+            val hdrBytes = readFully(input, 6)
+            val hdr = ByteBuffer.wrap(hdrBytes).order(ByteOrder.BIG_ENDIAN)
+            val version = hdr.get()
+            val type = hdr.get()
+            val len = hdr.int
+            if (version != Spake2Protocol.PACKET_VERSION) {
+                throw IllegalStateException("Unsupported ADB pairing version: $version")
+            }
+            if (len < 0 || len > maxPayload) {
+                throw IllegalStateException("Invalid ADB pairing packet payload length: $len")
+            }
+            val payload = if (len > 0) readFully(input, len) else ByteArray(0)
+            return PairingPacket(version, type, payload)
+        }
+
+        private fun readFully(input: InputStream, count: Int): ByteArray {
+            val out = ByteArray(count)
+            var read = 0
+            while (read < count) {
+                val n = input.read(out, read, count - read)
+                if (n < 0) throw EOFException("Unexpected EOF while reading $count bytes.")
+                read += n
+            }
+            return out
+        }
+
+        fun exportTlsKeyingMaterial(socket: SSLSocket, label: String, length: Int): ByteArray? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                return runCatching {
+                    SSLSockets.exportKeyingMaterial(socket, label, null, length)
+                }.getOrNull()
+            }
+            // Android 11 (API 30) fallback via platform Conscrypt
+            for (className in listOf("com.android.org.conscrypt.Conscrypt", "org.conscrypt.Conscrypt")) {
+                val exported = runCatching {
+                    val clazz = Class.forName(className)
+                    val method = clazz.getMethod(
+                        "exportKeyingMaterial",
+                        SSLSocket::class.java,
+                        String::class.java,
+                        ByteArray::class.java,
+                        Int::class.javaPrimitiveType
+                    )
+                    method.invoke(null, socket, label, null, length) as? ByteArray
+                }.getOrNull()
+                if (exported != null) return exported
+            }
+            return null
+        }
+
+        private fun buildPairingSslContext(identity: AdbKeyStore.AdbIdentity): SSLContext {
+            @SuppressLint("CustomX509TrustManager")
+            val pairingTrustManager = object : X509TrustManager {
+                @SuppressLint("TrustAllX509TrustManager")
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+
+                @SuppressLint("TrustAllX509TrustManager")
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    // Server authentication is bound cryptographically via SPAKE2 + 6-digit PIN
+                    // (for pairing) or mTLS client certificate acceptance by local adbd.
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            return SSLContext.getInstance("TLSv1.3").apply {
+                init(identity.buildKeyManagers(), arrayOf<TrustManager>(pairingTrustManager), SecureRandom())
+            }
+        }
+    }
+}

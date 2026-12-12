@@ -499,7 +499,6 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun activateWithShizuku() {
         viewModelScope.launch {
-            emitMessage("Starting MacroX Direct Helper via Shizuku...")
             when (val res = directCoordinator.activateWithShizuku()) {
                 is DirectConnectResult.Connected -> {
                     emitMessage("Direct Mode active via Shizuku (UID ${res.status.capabilities.helperUid}).")
@@ -525,11 +524,65 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startWirelessDiscovery() {
-        directCoordinator.wirelessDiscovery.startDiscovery()
+        directCoordinator.wirelessActivation.startDiscoveryAndRefresh()
     }
 
     fun stopWirelessDiscovery() {
         directCoordinator.wirelessDiscovery.stopDiscovery()
+    }
+
+    fun launchWirelessPairingNotificationAndSettings() {
+        val posted = directCoordinator.showWirelessPairingNotification()
+        val opened = directCoordinator.wirelessDiscovery.openDeveloperOptions()
+        if (posted) {
+            emitMessage("Pairing notification ready — pull down notifications after opening Pair with pairing code.")
+        } else if (opened) {
+            emitMessage("Enable notifications or return to MacroX to enter the 6-digit Wireless Debugging code.")
+        } else {
+            emitMessage("Open Settings > Developer Options > Wireless Debugging manually.")
+        }
+    }
+
+    fun pairWirelessWithCode(
+        code: String,
+        manualPairingEndpoint: String? = null,
+        manualConnectEndpoint: String? = null
+    ) {
+        viewModelScope.launch {
+            when (
+                val res = directCoordinator.pairWirelessAndActivate(
+                    pairingCode = code,
+                    manualPairingEndpoint = manualPairingEndpoint,
+                    manualConnectEndpoint = manualConnectEndpoint,
+                    updateNotification = false
+                )
+            ) {
+                is DirectConnectResult.Connected -> {
+                    emitMessage("Paired & activated Direct Mode (UID ${res.status.capabilities.helperUid}).")
+                }
+                is DirectConnectResult.Failed -> {
+                    emitMessage(res.reason)
+                }
+            }
+        }
+    }
+
+    fun reconnectWirelessDirect(manualConnectEndpoint: String? = null) {
+        viewModelScope.launch {
+            when (
+                val res = directCoordinator.reconnectWirelessAndActivate(
+                    manualConnectEndpoint = manualConnectEndpoint,
+                    updateNotification = false
+                )
+            ) {
+                is DirectConnectResult.Connected -> {
+                    emitMessage("Reconnected Direct Helper via Wireless ADB (UID ${res.status.capabilities.helperUid}).")
+                }
+                is DirectConnectResult.Failed -> {
+                    emitMessage(res.reason)
+                }
+            }
+        }
     }
 
     fun openDeveloperOptions() {

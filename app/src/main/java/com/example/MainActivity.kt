@@ -174,10 +174,15 @@ fun GameMacroApp(
         }
     }
 
+    var openSettingsAfterNotificationGrant by remember { mutableStateOf(false) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
         viewModel.refreshPermissions()
+        if (openSettingsAfterNotificationGrant) {
+            openSettingsAfterNotificationGrant = false
+            viewModel.launchWirelessPairingNotificationAndSettings()
+        }
     }
 
     val importJsonLauncher = rememberLauncherForActivityResult(
@@ -432,6 +437,7 @@ fun GameMacroApp(
                                 directStatus = directStatus,
                                 shizukuStatus = shizukuStatus,
                                 wirelessState = wirelessDiscoveryState,
+                                notificationsGranted = permissionStatus.notificationsGranted,
                                 settings = settings,
                                 onBack = { navController.popBackStack() },
                                 onActivateShizuku = viewModel::activateWithShizuku,
@@ -440,6 +446,18 @@ fun GameMacroApp(
                                 onStartWirelessDiscovery = viewModel::startWirelessDiscovery,
                                 onStopWirelessDiscovery = viewModel::stopWirelessDiscovery,
                                 onOpenDeveloperOptions = viewModel::openDeveloperOptions,
+                                onStartPairingNotification = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        !permissionStatus.notificationsGranted
+                                    ) {
+                                        openSettingsAfterNotificationGrant = true
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        viewModel.launchWirelessPairingNotificationAndSettings()
+                                    }
+                                },
+                                onPairWirelessCode = viewModel::pairWirelessWithCode,
+                                onReconnectWireless = viewModel::reconnectWirelessDirect,
                                 onTestConnection = viewModel::testDirectConnection,
                                 onStopHelper = viewModel::stopDirectHelper,
                                 onSetPreferDirectMode = viewModel::setPreferDirectMode,
