@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - '**'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,21 +35,46 @@ jobs:
       - name: Set up Gradle & restore dependency cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Robolectric Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-m2-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-m2-${{ runner.os }}-
+
       - name: Ensure Gradle wrapper & helper scripts are executable
-        run: chmod +x ./gradlew .github/scripts/ensure-debug-keystore.sh
+        run: chmod +x ./gradlew .github/scripts/ensure-debug-keystore.sh .github/scripts/gradle-retry.sh
 
       - name: Ensure temporary debug keystore exists
         id: debug_keystore
         run: .github/scripts/ensure-debug-keystore.sh
 
       - name: Compile application and unit tests (debug)
-        run: ./gradlew :app:assembleDebug :app:compileDebugUnitTestKotlin --stacktrace
+        run: |
+          .github/scripts/gradle-retry.sh \
+            ./gradlew :app:assembleDebug :app:compileDebugUnitTestKotlin \
+            --stacktrace \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          .github/scripts/gradle-retry.sh \
+            ./gradlew :app:testDebugUnitTest \
+            --no-configuration-cache \
+            --max-workers=2 \
+            --stacktrace \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000
 
       - name: Run Android Lint (debug)
-        run: ./gradlew :app:lintDebug --stacktrace
+        run: |
+          .github/scripts/gradle-retry.sh \
+            ./gradlew :app:lintDebug \
+            --stacktrace \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000
 
       - name: Upload test & lint reports
         if: always()

@@ -161,8 +161,16 @@ jobs:
       - name: Set up Gradle & restore dependency cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Robolectric Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-m2-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-m2-${{ runner.os }}-
+
       - name: Ensure Gradle wrapper & helper scripts are executable
-        run: chmod +x ./gradlew .github/scripts/release_apk_validator.py .github/scripts/ensure-debug-keystore.sh
+        run: chmod +x ./gradlew .github/scripts/release_apk_validator.py .github/scripts/ensure-debug-keystore.sh .github/scripts/gradle-retry.sh
 
       - name: Decode & verify production keystore, alias, and key password
         id: signing
@@ -271,7 +279,14 @@ jobs:
           set -o pipefail
           mkdir -p "${RUNNER_TEMP}/macrox-logs"
           echo "=== [Primary] :app:testDebugUnitTest ===" | tee "${RUNNER_TEMP}/macrox-logs/primary-build.log"
-          ./gradlew :app:testDebugUnitTest --stacktrace 2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
+          .github/scripts/gradle-retry.sh \
+            ./gradlew :app:testDebugUnitTest \
+            --no-configuration-cache \
+            --max-workers=2 \
+            --stacktrace \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000 \
+            2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
 
       - name: "[Primary] Run Android Lint for release"
         id: primary_lint
@@ -280,7 +295,12 @@ jobs:
         run: |
           set -o pipefail
           echo "=== [Primary] :app:lintRelease ===" | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
-          ./gradlew :app:lintRelease --stacktrace 2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
+          .github/scripts/gradle-retry.sh \
+            ./gradlew :app:lintRelease \
+            --stacktrace \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000 \
+            2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
 
       - name: "[Primary] Build signed release APK"
         id: primary_build
@@ -293,7 +313,12 @@ jobs:
         run: |
           set -o pipefail
           echo "=== [Primary] :app:assembleRelease ===" | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
-          ./gradlew :app:assembleRelease --stacktrace 2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
+          .github/scripts/gradle-retry.sh \
+            ./gradlew :app:assembleRelease \
+            --stacktrace \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000 \
+            2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
 
       - name: "[Primary] Validate freshly built release APK"
         id: primary_validate
