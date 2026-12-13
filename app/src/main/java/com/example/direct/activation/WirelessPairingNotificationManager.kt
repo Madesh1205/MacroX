@@ -1,6 +1,7 @@
 package com.example.direct.activation
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -63,10 +64,7 @@ class WirelessPairingNotificationManager(private val context: Context) {
             )
             .build()
 
-        return runCatching {
-            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
-            true
-        }.getOrDefault(false)
+        return postNotification(notification)
     }
 
     fun showProgressNotification(message: String) {
@@ -84,9 +82,7 @@ class WirelessPairingNotificationManager(private val context: Context) {
             .setContentIntent(buildOpenActivationIntent())
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
-        }
+        postNotification(notification)
     }
 
     fun showResultNotification(
@@ -114,8 +110,25 @@ class WirelessPairingNotificationManager(private val context: Context) {
             ))
         }
 
-        runCatching {
-            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, builder.build())
+        postNotification(builder.build())
+    }
+
+    private fun postNotification(notification: Notification): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return try {
+            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Throwable) {
+            false
         }
     }
 

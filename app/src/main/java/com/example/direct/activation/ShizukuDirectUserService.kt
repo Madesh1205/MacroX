@@ -11,7 +11,6 @@ import com.example.direct.helper.DirectHelperServer
 import com.example.direct.helper.DirectTouchInjector
 import com.example.direct.helper.GetEventTouchStreamSource
 import com.example.direct.protocol.DirectIpcProtocol
-import rikka.shizuku.ShizukuApiConstants
 import java.io.File
 
 /**
@@ -69,7 +68,7 @@ class ShizukuDirectUserService() : Binder() {
                 return true
             }
 
-            ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy -> {
+            SHIZUKU_TRANSACTION_DESTROY -> {
                 // Shizuku UserServiceManager sends 16777115 using Shizuku's own interface descriptor,
                 // so stop cleanly and return without enforceInterface(INTERFACE_DESCRIPTOR) mismatch.
                 runCatching { data.readInt() }
@@ -171,6 +170,7 @@ class ShizukuDirectUserService() : Binder() {
         const val TRANSACTION_START_HELPER = FIRST_CALL_TRANSACTION + 1
         const val TRANSACTION_STOP_HELPER = FIRST_CALL_TRANSACTION + 2
         const val TRANSACTION_DESTROY = FIRST_CALL_TRANSACTION + 3
-        const val SHIZUKU_TRANSACTION_DESTROY = ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy
+        // Matches rikka.shizuku.ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy (16777115)
+        const val SHIZUKU_TRANSACTION_DESTROY = 16777115
     }
 }
