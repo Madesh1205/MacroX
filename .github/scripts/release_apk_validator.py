@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -256,6 +257,21 @@ def validate_apk(
     }
 
 
+def write_github_outputs(output_path: Path, metadata: dict) -> None:
+    lines = [
+        "apk_path={}".format(metadata["apk_path"]),
+        "apk_name={}".format(metadata["apk_name"]),
+        "apk_size={}".format(metadata["size_bytes"]),
+        "apk_sha256={}".format(metadata["sha256"]),
+        "apk_version_code={}".format(metadata["version_code"]),
+        "apk_version_name={}".format(metadata["version_name"]),
+    ]
+    if "fallback_source" in metadata:
+        lines.append("fallback_source={}".format(metadata["fallback_source"]))
+    with output_path.open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MacroX Release APK selector and validator")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -279,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--min-version-code", type=int, required=True)
         p.add_argument("--expected-cert-sha256", default=None)
         p.add_argument("--min-bytes", type=int, default=DEFAULT_MIN_APK_BYTES)
+        p.add_argument("--stage-apk", default=None, help="Optional destination path to copy the validated APK")
+        p.add_argument("--github-output", default=None, help="Optional GITHUB_OUTPUT file to append validated metadata")
 
     args = parser.parse_args(argv)
     try:
@@ -311,10 +329,20 @@ def main(argv: list[str] | None = None) -> int:
             )
             res["fallback_source"] = str(chosen)
 
+        if args.stage_apk:
+            dest = Path(args.stage_apk)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(res["apk_path"]), dest)
+            res["apk_path"] = str(dest)
+            res["apk_name"] = dest.name
+
+        if args.github_output:
+            write_github_outputs(Path(args.github_output), res)
+
         print(json.dumps(res))
         return 0
     except ValidationError as exc:
-        print(f"VALIDATION_ERROR: {exc}", file=sys.stderr)
+        print("VALIDATION_ERROR: {}".format(exc), file=sys.stderr)
         return 1
 
 

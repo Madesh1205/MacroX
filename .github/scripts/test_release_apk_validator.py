@@ -177,6 +177,101 @@ class ReleaseApkValidatorTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 select_fallback_apk(apk_dir, "../MacroX-release.apk")
 
+    def test_cli_stage_apk_and_github_output_for_primary_and_fallback(self) -> None:
+        import json
+
+        script = Path(__file__).resolve().parent / "release_apk_validator.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            staged_primary = td_path / "staged" / "MacroX-v1.3.5-release.apk"
+            gh_out_primary = td_path / "primary.out"
+
+            proc = subprocess.run(
+                [
+                    "python3",
+                    str(script),
+                    "validate",
+                    "--apk",
+                    str(self.release_apk),
+                    "--sdk-root",
+                    str(self.sdk_root),
+                    "--expected-version",
+                    "1.3.5",
+                    "--min-version-code",
+                    "9",
+                    "--exact-version-code",
+                    "9",
+                    "--expected-cert-sha256",
+                    self.prod_cert_sha256,
+                    "--stage-apk",
+                    str(staged_primary),
+                    "--github-output",
+                    str(gh_out_primary),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            meta = json.loads(proc.stdout)
+            self.assertTrue(staged_primary.is_file())
+            self.assertEqual(meta["apk_path"], str(staged_primary))
+            self.assertEqual(meta["apk_name"], "MacroX-v1.3.5-release.apk")
+
+            out_map = dict(
+                line.split("=", 1) for line in gh_out_primary.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+            self.assertEqual(out_map["apk_path"], str(staged_primary))
+            self.assertEqual(out_map["apk_name"], "MacroX-v1.3.5-release.apk")
+            self.assertEqual(out_map["apk_size"], str(meta["size_bytes"]))
+            self.assertEqual(out_map["apk_sha256"], meta["sha256"])
+            self.assertEqual(out_map["apk_version_code"], "9")
+            self.assertEqual(out_map["apk_version_name"], "1.3.5")
+            self.assertNotIn("fallback_source", out_map)
+
+            # Fallback CLI staging + GITHUB_OUTPUT
+            apk_dir = td_path / "apk"
+            apk_dir.mkdir()
+            shutil.copy2(self.release_apk, apk_dir / "MacroX-release.apk")
+            staged_fb = td_path / "staged_fb" / "MacroX-v1.3.5-release.apk"
+            gh_out_fb = td_path / "fallback.out"
+
+            proc_fb = subprocess.run(
+                [
+                    "python3",
+                    str(script),
+                    "select-fallback",
+                    "--apk-dir",
+                    str(apk_dir),
+                    "--configured-name",
+                    "MacroX-release.apk",
+                    "--sdk-root",
+                    str(self.sdk_root),
+                    "--expected-version",
+                    "1.3.5",
+                    "--min-version-code",
+                    "9",
+                    "--exact-version-code",
+                    "9",
+                    "--expected-cert-sha256",
+                    self.prod_cert_sha256,
+                    "--stage-apk",
+                    str(staged_fb),
+                    "--github-output",
+                    str(gh_out_fb),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            meta_fb = json.loads(proc_fb.stdout)
+            self.assertTrue(staged_fb.is_file())
+            fb_map = dict(
+                line.split("=", 1) for line in gh_out_fb.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+            self.assertEqual(fb_map["apk_path"], str(staged_fb))
+            self.assertEqual(fb_map["apk_sha256"], meta_fb["sha256"])
+            self.assertEqual(fb_map["fallback_source"], str(apk_dir / "MacroX-release.apk"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

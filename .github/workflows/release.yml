@@ -331,37 +331,30 @@ jobs:
           fi
 
           SRC_APK="${APKS[0]}"
+          OUT_NAME="MacroX-v${{ steps.meta.outputs.version }}-release.apk"
+          OUT_APK="${RUNNER_TEMP}/${OUT_NAME}"
+
           META_JSON=$(python3 .github/scripts/release_apk_validator.py validate \
             --apk "$SRC_APK" \
             --sdk-root "${{ steps.sdk.outputs.sdk_root }}" \
             --expected-version "${{ steps.meta.outputs.version }}" \
             --min-version-code "${{ steps.meta.outputs.min_version_code }}" \
             --exact-version-code "${{ steps.meta.outputs.version_code }}" \
-            --expected-cert-sha256 "${{ steps.signing.outputs.cert_sha256 }}" 2> >(tee -a "$LOG_FILE" >&2))
+            --expected-cert-sha256 "${{ steps.signing.outputs.cert_sha256 }}" \
+            --stage-apk "$OUT_APK" \
+            --github-output "$GITHUB_OUTPUT" 2> >(tee -a "$LOG_FILE" >&2))
 
-          OUT_NAME="MacroX-v${{ steps.meta.outputs.version }}-release.apk"
-          OUT_APK="${RUNNER_TEMP}/${OUT_NAME}"
-          cp "$SRC_APK" "$OUT_APK"
-
-          PARSED=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(f"{d[\"size_bytes\"]}|{d[\"sha256\"]}|{d[\"version_code\"]}|{d[\"version_name\"]}")' "$META_JSON")
-          IFS='|' read -r APK_SIZE APK_SHA256 APK_CODE APK_VER <<< "$PARSED"
-
-          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
-          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
-          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
-          echo "apk_version_code=$APK_CODE" >> "$GITHUB_OUTPUT"
-          echo "apk_version_name=$APK_VER" >> "$GITHUB_OUTPUT"
-          echo "Validated Fresh Build APK: $OUT_NAME (${APK_SIZE} bytes, sha256=${APK_SHA256})." | tee -a "$LOG_FILE"
+          echo "Validated Fresh Build APK: ${OUT_NAME} (${META_JSON})" | tee -a "$LOG_FILE"
 
       # -----------------------------------------------------------------------
-      # Strict Fallback Path (ONLY if :app:assembleRelease / primary validation failed;
-      # NEVER runs when tests, lint, or signing fail, and NEVER accepts old/mismatched APKs)
+      # Strict Fallback Path (ONLY if :app:assembleRelease or primary validation failed;
+      # NEVER runs when primary build + primary validation both succeed,
+      # NEVER runs when tests, lint, or signing fail, and NEVER accepts debug/old/mismatched APKs)
       # -----------------------------------------------------------------------
 
       - name: "[Fallback] Validate matching pre-built release APK in apk/"
         id: fallback
-        if: steps.meta.outputs.should_release == 'true' && steps.primary_validate.outcome != 'success'
+        if: steps.meta.outputs.should_release == 'true' && (steps.primary_build.outcome != 'success' || steps.primary_validate.outcome != 'success')
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/macrox-logs"
@@ -380,6 +373,9 @@ jobs:
             ls -la apk/ || true
           } | tee "$FB_LOG"
 
+          OUT_NAME="MacroX-v${{ steps.meta.outputs.version }}-release.apk"
+          OUT_APK="${RUNNER_TEMP}/${OUT_NAME}"
+
           META_JSON=$(python3 .github/scripts/release_apk_validator.py select-fallback \
             --apk-dir "apk" \
             --configured-name "$CONFIGURED_FB" \
@@ -387,24 +383,12 @@ jobs:
             --expected-version "${{ steps.meta.outputs.version }}" \
             --min-version-code "${{ steps.meta.outputs.min_version_code }}" \
             --exact-version-code "${{ steps.meta.outputs.version_code }}" \
-            --expected-cert-sha256 "${{ steps.signing.outputs.cert_sha256 }}" 2> >(tee -a "$FB_LOG" >&2))
+            --expected-cert-sha256 "${{ steps.signing.outputs.cert_sha256 }}" \
+            --stage-apk "$OUT_APK" \
+            --github-output "$GITHUB_OUTPUT" 2> >(tee -a "$FB_LOG" >&2))
 
-          PARSED=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(f"{d[\"apk_path\"]}|{d[\"size_bytes\"]}|{d[\"sha256\"]}|{d[\"version_code\"]}|{d[\"version_name\"]}|{d[\"fallback_source\"]}")' "$META_JSON")
-          IFS='|' read -r SRC_APK APK_SIZE APK_SHA256 APK_CODE APK_VER FALLBACK_SRC <<< "$PARSED"
-
-          OUT_NAME="MacroX-v${{ steps.meta.outputs.version }}-release.apk"
-          OUT_APK="${RUNNER_TEMP}/${OUT_NAME}"
-          cp "$SRC_APK" "$OUT_APK"
-
-          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
-          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
-          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
-          echo "apk_version_code=$APK_CODE" >> "$GITHUB_OUTPUT"
-          echo "apk_version_name=$APK_VER" >> "$GITHUB_OUTPUT"
-          echo "fallback_source=$FALLBACK_SRC" >> "$GITHUB_OUTPUT"
           echo "failure_reason=$FAILURE_REASON" >> "$GITHUB_OUTPUT"
-          echo "Validated Fallback Build APK from '$FALLBACK_SRC' -> $OUT_NAME (${APK_SIZE} bytes, sha256=${APK_SHA256})." | tee -a "$FB_LOG"
+          echo "Validated Fallback Build APK: ${OUT_NAME} (${META_JSON})" | tee -a "$FB_LOG"
 
       # -----------------------------------------------------------------------
       # Finalize Artifact Metadata, Summary, Notes, Tag & GitHub Release
@@ -415,7 +399,7 @@ jobs:
         if: steps.meta.outputs.should_release == 'true'
         run: |
           set -euo pipefail
-          if [ "${{ steps.primary_validate.outcome }}" == "success" ]; then
+          if [ "${{ steps.primary_build.outcome }}" == "success" ] && [ "${{ steps.primary_validate.outcome }}" == "success" ]; then
             BUILD_STATUS="Fresh Build"
             APK_PATH="${{ steps.primary_validate.outputs.apk_path }}"
             APK_NAME="${{ steps.primary_validate.outputs.apk_name }}"
