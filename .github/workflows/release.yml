@@ -161,8 +161,8 @@ jobs:
       - name: Set up Gradle & restore dependency cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Gradle wrapper & validator script are executable
-        run: chmod +x ./gradlew .github/scripts/release_apk_validator.py
+      - name: Ensure Gradle wrapper & helper scripts are executable
+        run: chmod +x ./gradlew .github/scripts/release_apk_validator.py .github/scripts/ensure-debug-keystore.sh
 
       - name: Decode & verify production keystore, alias, and key password
         id: signing
@@ -259,6 +259,10 @@ jobs:
       # -----------------------------------------------------------------------
       # Primary Release Path (continue-on-error allows verified fallback if build fails)
       # -----------------------------------------------------------------------
+
+      - name: Ensure temporary debug keystore exists for debug unit tests
+        id: debug_keystore
+        run: .github/scripts/ensure-debug-keystore.sh
 
       - name: "[Primary] Run unit tests"
         id: primary_tests
@@ -615,4 +619,7 @@ jobs:
             fi
             rm -f "${RUNNER_TEMP}"/MacroX-v*-release.apk "${RUNNER_TEMP}/RELEASE_NOTES.md"
             rm -rf "${RUNNER_TEMP}/macrox-logs"
+          fi
+          if [ "${{ steps.debug_keystore.outputs.created }}" == "true" ] && [ -n "${{ steps.debug_keystore.outputs.keystore_path }}" ]; then
+            rm -f "${{ steps.debug_keystore.outputs.keystore_path }}"
           fi

@@ -34,8 +34,12 @@ jobs:
       - name: Set up Gradle & restore dependency cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Gradle wrapper is executable
-        run: chmod +x ./gradlew
+      - name: Ensure Gradle wrapper & helper scripts are executable
+        run: chmod +x ./gradlew .github/scripts/ensure-debug-keystore.sh
+
+      - name: Ensure temporary debug keystore exists
+        id: debug_keystore
+        run: .github/scripts/ensure-debug-keystore.sh
 
       - name: Compile application and unit tests (debug)
         run: ./gradlew :app:assembleDebug :app:compileDebugUnitTestKotlin --stacktrace
@@ -58,3 +62,7 @@ jobs:
             app/build/test-results/testDebugUnitTest/
             app/build/reports/lint-results-debug.html
             app/build/reports/lint-results-debug.xml
+
+      - name: Clean up temporary debug keystore
+        if: always() && steps.debug_keystore.outputs.created == 'true'
+        run: rm -f "${{ steps.debug_keystore.outputs.keystore_path }}"
