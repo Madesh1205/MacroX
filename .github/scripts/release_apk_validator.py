@@ -273,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             p.add_argument("--apk-dir", default="apk")
             p.add_argument("--configured-name", default="MacroX-release.apk")
+            p.add_argument("--exact-version-code", type=int, default=None)
         p.add_argument("--sdk-root", default=os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
         p.add_argument("--expected-version", required=True)
         p.add_argument("--min-version-code", type=int, required=True)
@@ -304,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
                 build_tools_dir=bt,
                 expected_version=args.expected_version,
                 min_version_code=args.min_version_code,
-                exact_version_code=None,
+                exact_version_code=args.exact_version_code,
                 expected_cert_sha256=args.expected_cert_sha256,
                 min_bytes=args.min_bytes,
             )

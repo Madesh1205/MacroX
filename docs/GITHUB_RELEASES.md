@@ -3,7 +3,7 @@
 MacroX uses two GitHub Actions workflows to validate changes and publish signed Android release APKs without ever committing signing keys or passwords to the repository:
 
 - **Continuous Integration (`.github/workflows/ci.yml`):** Runs on pushes and pull requests. Compiles the app (`:app:assembleDebug` and test sources), runs unit tests (`:app:testDebugUnitTest`), and runs Android Lint (`:app:lintDebug`). It never creates or publishes GitHub Releases.
-- **Automated Release (`.github/workflows/release.yml`):** Runs when a version tag matching `v*` (for example `v1.4.0`) is pushed, or when triggered manually via **Actions -> MacroX Release Pipeline -> Run workflow** (`workflow_dispatch`) with an existing tag. It checks out the exact tagged commit, runs mandatory unit tests (`:app:testDebugUnitTest`) and release lint (`:app:lintRelease`), builds and signs the release APK (`:app:assembleRelease`), verifies the APK signature and manifest metadata (`apksigner` and `aapt2`), generates release notes from Git history, and publishes **`MacroX-vX.Y.Z-release.apk`** to a GitHub Release titled **`MacroX vX.Y.Z`** (`Fresh Build`). If the primary Gradle build, test, lint, or primary validation step fails, it safely falls back to a strictly verified pre-built production release APK committed inside `apk/` of that tagged commit (`Fallback Build`).
+- **Fully Automatic Release (`.github/workflows/release.yml`):** Automatically starts whenever **MacroX Android CI** succeeds for a `push` to `main` (`workflow_run` trigger—no manual tags, no manual `workflow_dispatch`, and no releases on pull requests, other branches, or failed CI runs). It checks out the exact CI-verified commit SHA, automatically computes the next unique sequential `versionName` and strictly increasing `versionCode` without committing back to `main`, enforces mandatory unit tests (`:app:testDebugUnitTest`), release lint (`:app:lintRelease`), production JKS signing, and APK metadata/signature validation (`apksigner` and `aapt2`), then automatically creates an annotated Git tag (`vX.Y.Z`) and publishes a stable GitHub Release titled **`MacroX vX.Y.Z`** with **`MacroX-vX.Y.Z-release.apk`** and SHA-256 checksum.
 
 ---
 
@@ -95,80 +95,39 @@ You can generate your keystore, encode `KEYSTORE_BASE64`, and add all 4 GitHub S
 
 ---
 
-## 3. Automatic APK Fallback (`apk/`)
+## 3. Automatic Versioning & Build Verification
 
-When a `vX.Y.Z` tag runs `.github/workflows/release.yml`:
+Whenever a `push` to `main` passes **MacroX Android CI**, `.github/workflows/release.yml` runs automatically:
 
-1. **Primary Release (`Fresh Build`):**
-   - Checks out the exact tagged commit (`refs/tags/<tag>^{commit}`), verifies the signing keystore (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS=upload`, and `KEY_PASSWORD`), and runs `:app:testDebugUnitTest`, `:app:lintRelease`, `:app:assembleRelease`, and `.github/scripts/release_apk_validator.py validate`.
-   - If all pass, publishes the freshly compiled APK as **`MacroX-vX.Y.Z-release.apk`** with **`Fresh Build`** status.
-2. **Fallback Release (`Fallback Build`):**
-   - Triggers **only** if a build-related primary step fails (unit tests, release lint, `:app:assembleRelease`, or primary APK validation) **after** signing secrets/keystore validation has succeeded.
-   - Inspects the `apk/` directory **inside the checked-out tagged commit** and looks for **`apk/MacroX-release.apk`** (or the `fallback_apk_filename` workflow input / `FALLBACK_APK_FILENAME` repository variable). Because `release.yml` checks out the exact tagged commit, any fallback APK must already be committed inside `apk/` of that tag before running the workflow—files added later on `main` are not included unless tagged.
-   - Never commits, renames, or disguises a debug APK as a release APK. For example, `apk/MacroX-v1.3.5-debug.apk` is intentionally rejected both by filename and by `application-debuggable` / `CN=Android Debug` certificate verification.
-   - If multiple APKs exist in `apk/` and the explicitly configured filename is missing, fallback **fails safely** rather than guessing an arbitrary APK.
-   - Before publishing, `.github/scripts/release_apk_validator.py select-fallback` enforces ALL of these checks:
-     - APK exists, is non-empty (`>= 1 MB`), and passes ZIP/APK integrity (`AndroidManifest.xml`, `resources.arsc`, `classes.dex`).
-     - Filename is not a debug/unsigned APK and `aapt2 dump badging` confirms `application-debuggable` is absent.
-     - `apksigner verify` passes, the certificate is not `CN=Android Debug`, and its **SHA-256 fingerprint strictly matches** your production `KEYSTORE_BASE64` certificate.
-     - Package ID equals `com.aistudio.gamemacro.kqvnpx`, app label equals `MacroX`, and `MainActivity` is present.
-     - `versionName` matches the release tag `X.Y.Z` and `versionCode` is valid (`>= app/build.gradle.kts versionCode` and strictly greater than the previous `v*` tag's `versionCode`).
-   - Publishes **`MacroX-vX.Y.Z-release.apk`** with **`Fallback Build`** clearly stated in both the GitHub Release notes and the GitHub Actions job summary, together with the original primary failure reason and selected fallback source path.
-   - Uploads both `primary-build.log` and `fallback.log` (plus unit test and release lint reports) as workflow artifacts (`macrox-release-logs-<tag>`).
-
----
-
-## 4. First Release Procedure
-
-1. Ensure your local repository is initialized/connected to GitHub and your default branch (`main`) passes CI.
-2. Add the four required secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) in **Settings -> Secrets and variables -> Actions**.
-3. Check `app/build.gradle.kts` `defaultConfig`:
-   - `applicationId = "com.aistudio.gamemacro.kqvnpx"`
-   - `versionCode` (currently `9`)
-   - `versionName` (currently `"1.3.5"`)
-4. Update `versionCode` and `versionName` for your target release (for example `versionCode = 10`, `versionName = "1.4.0"`), commit, and push to `main`.
-5. Wait for `.github/workflows/ci.yml` to succeed on `main`.
-6. Create and push the annotated tag matching `versionName`:
-   ```bash
-   git tag -a v1.4.0 -m "MacroX v1.4.0"
-   git push origin v1.4.0
-   ```
-7. Monitor the **Actions -> MacroX Release Pipeline** workflow until the GitHub Release **`MacroX v1.4.0`** appears with **`MacroX-v1.4.0-release.apk`**.
+1. **Duplicate-Commit & Race Protection:**
+   - Serialized by `concurrency: group: macrox-auto-release-main` (`cancel-in-progress: false`).
+   - Checks out the exact CI-verified commit SHA (`github.event.workflow_run.head_sha`).
+   - `.github/scripts/auto_release_version.py` checks all existing Git tags and GitHub Releases; if the commit SHA is already published, the workflow skips cleanly without duplicating the release.
+2. **Automatic Sequential Versioning (Zero Commits Back to `main`):**
+   - Reads the baseline from `app/build.gradle.kts` (`versionCode = 9`, `versionName = "1.3.5"`), all existing `v*` Git tag annotations (`MacroX-Version-Code: <N>`), and all existing GitHub Releases.
+   - First automatic release advances strictly past the baseline (`v1.3.6`, `versionCode = 10`) so it installs cleanly as an in-place upgrade over any existing `1.3.5 (9)` installation.
+   - Each subsequent push to `main` increments automatically (`v1.3.7` / `11`, `v1.3.8` / `12`, …) via `-PmacroxVersionCode` / `-PmacroxVersionName` passed to Gradle—never committing back to `main` and never creating infinite CI loops.
+   - Optional manual minor/major bumps in `app/build.gradle.kts` (for example setting `baseVersionName = "1.4.0"`) are honored automatically while still guaranteeing strictly increasing `versionCode`.
+3. **Mandatory Quality Gates:**
+   - All four signing secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS=upload`, `KEY_PASSWORD`) and private key unlock (`KeyStore.getKey`) must succeed.
+   - `:app:testDebugUnitTest` and `:app:lintRelease` are mandatory—any test, lint, or signing failure aborts publication completely.
+4. **Primary Build (`Fresh Build`) & Strict Fallback (`Fallback Build`):**
+   - Compiles `:app:assembleRelease` with the resolved `versionCode`/`versionName` and verifies the APK with `apksigner verify` (production certificate SHA-256 match, non-debug) and `aapt2 dump badging` (exact package ID `com.aistudio.gamemacro.kqvnpx`, exact `versionName`, exact `versionCode`, non-debuggable).
+   - Fallback (`apk/MacroX-release.apk` or `FALLBACK_APK_FILENAME`) is checked **only** if `:app:assembleRelease` itself fails (never after test, lint, or signing failure), and enforces the **exact** target `versionName`, `versionCode`, and production certificate—so debug, older, or mismatched APKs are always rejected.
+5. **Automatic Stable Release Publication:**
+   - Creates an annotated Git tag `vX.Y.Z` on the exact commit SHA, pushes the tag, and publishes a normal stable GitHub Release **`MacroX vX.Y.Z`** with **`MacroX-vX.Y.Z-release.apk`**, commit changelog since the previous release, and SHA-256 checksum.
 
 ---
 
-## 5. Subsequent Release Procedure
+## 4. First & Subsequent Automatic Releases
 
-For every new release (`vX.Y.Z`):
+No manual tags, manual `workflow_dispatch`, or manual GitHub Release creation is required:
 
-1. Increment `versionCode` strictly by at least `+1` in `app/build.gradle.kts`, and set `versionName = "X.Y.Z"`.
-2. Commit your release bump and verify CI passes:
-   ```bash
-   git add app/build.gradle.kts
-   git commit -m "chore(release): prepare MacroX vX.Y.Z"
-   git push origin main
-   ```
-3. Create and push the matching `vX.Y.Z` tag:
-   ```bash
-   git tag -a vX.Y.Z -m "MacroX vX.Y.Z"
-   git push origin vX.Y.Z
-   ```
-
-The release pipeline automatically:
-- Rejects tags whose `versionName` does not match `app/build.gradle.kts`.
-- Rejects tags whose `versionCode` is not strictly higher than the previous `v*` release tag.
-- Refuses to overwrite an existing GitHub Release.
-
-### Manual Release Testing (`workflow_dispatch`)
-
-You can manually run or re-run `.github/workflows/release.yml` for an existing unreleased tag from the GitHub web UI (useful on mobile or when retrying after fixing secrets):
-
-1. Ensure the target tag (for example `v1.3.5` or `v1.4.0`) already exists in the repository and points to a commit whose `app/build.gradle.kts` `versionName` matches the tag.
-2. Open **Actions -> MacroX Release Pipeline -> Run workflow**.
-3. Enter `release_tag` (for example `v1.3.5`) and optionally override `fallback_apk_filename` (for example `MacroX-release.apk`).
-4. Click **Run workflow**.
-
-The workflow checks out that exact tag commit, runs all tag/version/signing/release-existence checks, and will still refuse to overwrite if a GitHub Release for that tag already exists.
+1. Configure the four required secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS=upload`, `KEY_PASSWORD`) once under **Repository Settings -> Secrets and variables -> Actions**.
+2. Push (or merge) commits to `main`.
+3. Wait for **MacroX Android CI** to succeed on `main`.
+4. **MacroX Release Pipeline** triggers automatically for that exact commit, builds and validates **`MacroX-v1.3.6-release.apk`** (`versionCode = 10` on the first run), tags `v1.3.6`, and publishes the stable GitHub Release **`MacroX v1.3.6`**.
+5. Every future push to `main` that passes CI repeats this automatically (`v1.3.7` / `11`, `v1.3.8` / `12`, …).
 
 ---
 

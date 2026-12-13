@@ -16,8 +16,23 @@ android {
     applicationId = "com.aistudio.gamemacro.kqvnpx"
     minSdk = 29
     targetSdk = 36
-    versionCode = 9
-    versionName = "1.3.5"
+
+    val baseVersionCode = 9
+    val baseVersionName = "1.3.5"
+    val overrideVersionCode = providers.gradleProperty("macroxVersionCode").orNull
+      ?: providers.environmentVariable("MACROX_VERSION_CODE").orNull
+    val overrideVersionName = providers.gradleProperty("macroxVersionName").orNull
+      ?: providers.environmentVariable("MACROX_VERSION_NAME").orNull
+
+    versionCode = overrideVersionCode?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+      val parsed = raw.toIntOrNull()
+        ?: throw GradleException("Invalid macroxVersionCode '$raw': must be a positive integer.")
+      require(parsed >= baseVersionCode) {
+        "macroxVersionCode ($parsed) must not be lower than baseline versionCode ($baseVersionCode)."
+      }
+      parsed
+    } ?: baseVersionCode
+    versionName = overrideVersionName?.trim()?.takeIf { it.isNotEmpty() } ?: baseVersionName
     buildConfigField("boolean", "DIRECT_MODE_ENABLED", "true")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

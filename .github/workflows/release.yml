@@ -1,26 +1,18 @@
 name: MacroX Release Pipeline
 
 on:
-  push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'Existing version tag to build and release (e.g. v1.3.5 or v1.4.0)'
-        required: true
-        type: string
-      fallback_apk_filename:
-        description: 'Optional fallback APK filename in apk/ (defaults to FALLBACK_APK_FILENAME or MacroX-release.apk)'
-        required: false
-        default: ''
-        type: string
+  workflow_run:
+    workflows: ["MacroX Android CI"]
+    types:
+      - completed
+    branches:
+      - main
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+  group: macrox-auto-release-main
   cancel-in-progress: false
 
 env:
@@ -28,112 +20,94 @@ env:
 
 jobs:
   release:
-    name: Build, Verify & Publish MacroX Release
+    name: Build, Verify & Publish Automatic MacroX Release
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-      - name: Check out repository with full Git tags and history
+      - name: Check out exact CI-verified commit with full Git tags and history
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
-      - name: Validate release tag, check out tagged commit & block duplicate releases
+      - name: Resolve next automatic release version & guard against duplicate commits
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.release_tag }}
-          INPUT_FALLBACK_NAME: ${{ inputs.fallback_apk_filename }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN_URL: ${{ github.event.workflow_run.html_url }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" == "workflow_dispatch" ]; then
-            TAG_NAME="$(printf '%s' "$INPUT_TAG" | xargs)"
-          else
-            TAG_NAME="${GITHUB_REF_NAME}"
-          fi
+          git fetch --tags --force --quiet origin
 
-          if [[ ! "$TAG_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?)$ ]]; then
-            echo "::error::Tag '$TAG_NAME' does not match semantic version pattern 'vX.Y.Z'."
+          CHECKED_OUT_SHA="$(git rev-parse HEAD)"
+          if [ "$CHECKED_OUT_SHA" != "$TARGET_SHA" ]; then
+            echo "::error::Checked out SHA '$CHECKED_OUT_SHA' does not match CI-verified SHA '$TARGET_SHA'."
             exit 1
           fi
-          VERSION="${BASH_REMATCH[1]}"
 
-          # Ensure tag exists and check out the exact tagged commit so apk/ and Gradle match the tag
-          git fetch --tags --force --quiet origin || true
-          if ! git rev-parse -q --verify "refs/tags/${TAG_NAME}^{commit}" >/dev/null 2>&1; then
-            echo "::error::Git tag '$TAG_NAME' does not exist in the repository. Create and push tag '$TAG_NAME' before running this release workflow."
-            exit 1
+          RELEASES_JSON="${RUNNER_TEMP}/existing-releases.json"
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" \
+            | python3 -c 'import json, sys; pages = json.load(sys.stdin); flat = [r for p in pages for r in (p if isinstance(p, list) else [p])]; print(json.dumps(flat))' \
+            > "$RELEASES_JSON"
+
+          META_JSON="$(python3 .github/scripts/auto_release_version.py \
+            --target-sha "$TARGET_SHA" \
+            --releases-json "$RELEASES_JSON")"
+
+          ALREADY_RELEASED="$(python3 -c 'import json,sys; print("true" if json.loads(sys.argv[1]).get("already_released") else "false")' "$META_JSON")"
+          if [ "$ALREADY_RELEASED" == "true" ]; then
+            EXISTING_TAG="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("existing_tag", ""))' "$META_JSON")"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "existing_tag=$EXISTING_TAG" >> "$GITHUB_OUTPUT"
+            echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+            echo "::notice::Commit ${TARGET_SHA:0:8} was already published as release '${EXISTING_TAG}'. Skipping duplicate release."
+            {
+              echo "## MacroX Automatic Release Skipped"
+              echo ""
+              echo "- Commit \`${TARGET_SHA}\` is already released as \`${EXISTING_TAG}\`."
+              echo "- Triggering CI run: ${CI_RUN_URL}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          git checkout --detach "refs/tags/${TAG_NAME}^{commit}"
-          TARGET_SHA=$(git rev-parse HEAD)
+
+          PARSED="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("|".join([d["tag"], d["version_name"], str(d["version_code"]), str(d["min_version_code"]), d["prev_tag"]]))' "$META_JSON")"
+          IFS='|' read -r TAG_NAME VERSION VERSION_CODE MIN_VERSION_CODE PREV_TAG <<< "$PARSED"
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             echo "::error::GitHub Release '$TAG_NAME' already exists. Refusing to overwrite an existing release."
             exit 1
           fi
-
-          # Read versionCode & versionName from the tagged commit's app/build.gradle.kts
-          GRADLE_INFO=$(python3 - <<'PY'
-          import pathlib, re, sys
-          text = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
-          code_m = re.search(r'\bversionCode\s*=\s*(\d+)', text)
-          name_m = re.search(r'\bversionName\s*=\s*"([^"]+)"', text)
-          if not code_m or not name_m:
-              print("ERROR: Could not parse versionCode/versionName from app/build.gradle.kts", file=sys.stderr)
-              sys.exit(1)
-          print(f"{code_m.group(1)}|{name_m.group(1)}")
-          PY
-          )
-          VERSION_CODE="${GRADLE_INFO%%|*}"
-          VERSION_NAME="${GRADLE_INFO#*|}"
-
-          if [ "$VERSION_NAME" != "$VERSION" ]; then
-            echo "::error::Tag version '$VERSION' does not match tagged app/build.gradle.kts versionName '$VERSION_NAME'."
-            exit 1
-          fi
-          if [ "$VERSION_CODE" -lt 1 ]; then
-            echo "::error::Invalid versionCode '$VERSION_CODE' in app/build.gradle.kts."
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG_NAME}")" ]; then
+            echo "::error::Remote Git tag '$TAG_NAME' already exists. Refusing to reuse or overwrite an existing tag."
             exit 1
           fi
 
-          # Find immediately preceding ancestor version tag and verify strictly increasing versionCode
-          PREV_TAG=""
-          PREV_CODE=0
-          if git rev-parse --verify "${TARGET_SHA}^" >/dev/null 2>&1; then
-            PREV_TAG=$(git tag -l 'v*' --merged "${TARGET_SHA}^" --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)
-          fi
-          if [ -n "$PREV_TAG" ]; then
-            FOUND_PREV=$(git show "$PREV_TAG:app/build.gradle.kts" 2>/dev/null | sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' | head -n 1 || true)
-            if [ -n "$FOUND_PREV" ]; then
-              PREV_CODE="$FOUND_PREV"
-              if [ "$VERSION_CODE" -le "$PREV_CODE" ]; then
-                echo "::error::versionCode ($VERSION_CODE) must be strictly greater than previous release $PREV_TAG versionCode ($PREV_CODE)."
-                exit 1
-              fi
-            fi
-          fi
-
-          MIN_VERSION_CODE=$(( PREV_CODE + 1 ))
-          if [ "$VERSION_CODE" -gt "$MIN_VERSION_CODE" ]; then
-            MIN_VERSION_CODE="$VERSION_CODE"
-          fi
-
-          FALLBACK_NAME="$(printf '%s' "${INPUT_FALLBACK_NAME:-${DEFAULT_FALLBACK_APK_FILENAME}}" | xargs)"
+          FALLBACK_NAME="$(printf '%s' "${DEFAULT_FALLBACK_APK_FILENAME}" | xargs)"
           if [ -z "$FALLBACK_NAME" ]; then
             FALLBACK_NAME="MacroX-release.apk"
           fi
 
-          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
-          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "min_version_code=$MIN_VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
-          echo "fallback_apk_filename=$FALLBACK_NAME" >> "$GITHUB_OUTPUT"
-          echo "Validated release tag $TAG_NAME @ ${TARGET_SHA:0:8} (versionName=$VERSION_NAME, versionCode=$VERSION_CODE, minVersionCode=$MIN_VERSION_CODE, fallback=$FALLBACK_NAME)."
+          {
+            echo "should_release=true"
+            echo "tag=$TAG_NAME"
+            echo "target_sha=$TARGET_SHA"
+            echo "version=$VERSION"
+            echo "version_code=$VERSION_CODE"
+            echo "min_version_code=$MIN_VERSION_CODE"
+            echo "prev_tag=$PREV_TAG"
+            echo "fallback_apk_filename=$FALLBACK_NAME"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved automatic release $TAG_NAME @ ${TARGET_SHA:0:8} (versionName=$VERSION, versionCode=$VERSION_CODE, prevTag=${PREV_TAG:-none})."
 
       - name: Validate signing secrets (fail safely if missing)
+        if: steps.meta.outputs.should_release == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -153,15 +127,18 @@ jobs:
           fi
 
       - name: Set up JDK 21
+        if: steps.meta.outputs.should_release == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle & restore dependency cache
+        if: steps.meta.outputs.should_release == 'true'
         uses: gradle/actions/setup-gradle@v4
 
       - name: Cache Robolectric Maven artifacts
+        if: steps.meta.outputs.should_release == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository
@@ -170,10 +147,12 @@ jobs:
             robolectric-m2-${{ runner.os }}-
 
       - name: Ensure Gradle wrapper & helper scripts are executable
-        run: chmod +x ./gradlew .github/scripts/release_apk_validator.py .github/scripts/ensure-debug-keystore.sh .github/scripts/gradle-retry.sh
+        if: steps.meta.outputs.should_release == 'true'
+        run: chmod +x ./gradlew .github/scripts/release_apk_validator.py .github/scripts/auto_release_version.py .github/scripts/ensure-debug-keystore.sh .github/scripts/gradle-retry.sh
 
       - name: Decode & verify production keystore, alias, and key password
         id: signing
+        if: steps.meta.outputs.should_release == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -250,6 +229,7 @@ jobs:
 
       - name: Ensure Android SDK build-tools are ready
         id: sdk
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -265,46 +245,54 @@ jobs:
           echo "sdk_root=$SDK_ROOT" >> "$GITHUB_OUTPUT"
 
       # -----------------------------------------------------------------------
-      # Primary Release Path (continue-on-error allows verified fallback if build fails)
+      # Mandatory Quality Gates (failures strictly block publication)
       # -----------------------------------------------------------------------
 
       - name: Ensure temporary debug keystore exists for debug unit tests
         id: debug_keystore
+        if: steps.meta.outputs.should_release == 'true'
         run: .github/scripts/ensure-debug-keystore.sh
 
-      - name: "[Primary] Run unit tests"
+      - name: "[Mandatory] Run unit tests"
         id: primary_tests
-        continue-on-error: true
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           set -o pipefail
           mkdir -p "${RUNNER_TEMP}/macrox-logs"
-          echo "=== [Primary] :app:testDebugUnitTest ===" | tee "${RUNNER_TEMP}/macrox-logs/primary-build.log"
+          echo "=== [Mandatory] :app:testDebugUnitTest ===" | tee "${RUNNER_TEMP}/macrox-logs/primary-build.log"
           .github/scripts/gradle-retry.sh \
             ./gradlew :app:testDebugUnitTest \
             --no-configuration-cache \
             --max-workers=2 \
+            -PmacroxVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PmacroxVersionName="${{ steps.meta.outputs.version }}" \
             --stacktrace \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \
             -Dorg.gradle.internal.http.socketTimeout=60000 \
             2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
 
-      - name: "[Primary] Run Android Lint for release"
+      - name: "[Mandatory] Run Android Lint for release"
         id: primary_lint
-        if: steps.primary_tests.outcome == 'success'
-        continue-on-error: true
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           set -o pipefail
-          echo "=== [Primary] :app:lintRelease ===" | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
+          echo "=== [Mandatory] :app:lintRelease ===" | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
           .github/scripts/gradle-retry.sh \
             ./gradlew :app:lintRelease \
+            -PmacroxVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PmacroxVersionName="${{ steps.meta.outputs.version }}" \
             --stacktrace \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \
             -Dorg.gradle.internal.http.socketTimeout=60000 \
             2>&1 | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
+
+      # -----------------------------------------------------------------------
+      # Primary Signed Release Build & Strict Validation
+      # -----------------------------------------------------------------------
 
       - name: "[Primary] Build signed release APK"
         id: primary_build
-        if: steps.primary_tests.outcome == 'success' && steps.primary_lint.outcome == 'success'
+        if: steps.meta.outputs.should_release == 'true'
         continue-on-error: true
         env:
           KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
@@ -312,9 +300,11 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -o pipefail
-          echo "=== [Primary] :app:assembleRelease ===" | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
+          echo "=== [Primary] :app:assembleRelease (versionName=${{ steps.meta.outputs.version }}, versionCode=${{ steps.meta.outputs.version_code }}) ===" | tee -a "${RUNNER_TEMP}/macrox-logs/primary-build.log"
           .github/scripts/gradle-retry.sh \
             ./gradlew :app:assembleRelease \
+            -PmacroxVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PmacroxVersionName="${{ steps.meta.outputs.version }}" \
             --stacktrace \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \
             -Dorg.gradle.internal.http.socketTimeout=60000 \
@@ -322,7 +312,7 @@ jobs:
 
       - name: "[Primary] Validate freshly built release APK"
         id: primary_validate
-        if: steps.primary_tests.outcome == 'success' && steps.primary_lint.outcome == 'success' && steps.primary_build.outcome == 'success'
+        if: steps.meta.outputs.should_release == 'true' && steps.primary_build.outcome == 'success'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -365,32 +355,28 @@ jobs:
           echo "Validated Fresh Build APK: $OUT_NAME (${APK_SIZE} bytes, sha256=${APK_SHA256})." | tee -a "$LOG_FILE"
 
       # -----------------------------------------------------------------------
-      # Fallback Release Path (runs ONLY if primary build/validation failed)
+      # Strict Fallback Path (ONLY if :app:assembleRelease / primary validation failed;
+      # NEVER runs when tests, lint, or signing fail, and NEVER accepts old/mismatched APKs)
       # -----------------------------------------------------------------------
 
-      - name: "[Fallback] Select and validate existing release APK from tagged apk/"
+      - name: "[Fallback] Validate matching pre-built release APK in apk/"
         id: fallback
-        if: steps.primary_validate.outcome != 'success'
+        if: steps.meta.outputs.should_release == 'true' && steps.primary_validate.outcome != 'success'
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/macrox-logs"
           FB_LOG="${RUNNER_TEMP}/macrox-logs/fallback.log"
           CONFIGURED_FB="${{ steps.meta.outputs.fallback_apk_filename }}"
 
-          FAILURE_REASON="Unknown primary build failure"
-          if [ "${{ steps.primary_tests.outcome }}" != "success" ]; then
-            FAILURE_REASON="Primary unit tests (:app:testDebugUnitTest) failed"
-          elif [ "${{ steps.primary_lint.outcome }}" != "success" ]; then
-            FAILURE_REASON="Primary release lint (:app:lintRelease) failed"
-          elif [ "${{ steps.primary_build.outcome }}" != "success" ]; then
+          if [ "${{ steps.primary_build.outcome }}" != "success" ]; then
             FAILURE_REASON="Primary Gradle release build (:app:assembleRelease) failed"
-          elif [ "${{ steps.primary_validate.outcome }}" != "success" ]; then
+          else
             FAILURE_REASON="Primary release APK validation failed"
           fi
 
           {
-            echo "=== [Fallback] Primary pipeline failed: $FAILURE_REASON ==="
-            echo "Inspecting tagged commit apk/ directory (configured fallback filename: $CONFIGURED_FB)..."
+            echo "=== [Fallback] Primary APK build/validation failed: $FAILURE_REASON ==="
+            echo "Checking apk/ for an exact-version, production-signed fallback APK (${CONFIGURED_FB}, v${{ steps.meta.outputs.version }} / versionCode ${{ steps.meta.outputs.version_code }})..."
             ls -la apk/ || true
           } | tee "$FB_LOG"
 
@@ -400,6 +386,7 @@ jobs:
             --sdk-root "${{ steps.sdk.outputs.sdk_root }}" \
             --expected-version "${{ steps.meta.outputs.version }}" \
             --min-version-code "${{ steps.meta.outputs.min_version_code }}" \
+            --exact-version-code "${{ steps.meta.outputs.version_code }}" \
             --expected-cert-sha256 "${{ steps.signing.outputs.cert_sha256 }}" 2> >(tee -a "$FB_LOG" >&2))
 
           PARSED=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(f"{d[\"apk_path\"]}|{d[\"size_bytes\"]}|{d[\"sha256\"]}|{d[\"version_code\"]}|{d[\"version_name\"]}|{d[\"fallback_source\"]}")' "$META_JSON")
@@ -420,11 +407,12 @@ jobs:
           echo "Validated Fallback Build APK from '$FALLBACK_SRC' -> $OUT_NAME (${APK_SIZE} bytes, sha256=${APK_SHA256})." | tee -a "$FB_LOG"
 
       # -----------------------------------------------------------------------
-      # Finalize Release Status, Summary & Notes
+      # Finalize Artifact Metadata, Summary, Notes, Tag & GitHub Release
       # -----------------------------------------------------------------------
 
       - name: Finalize release artifact metadata & write workflow summary
         id: artifact
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           set -euo pipefail
           if [ "${{ steps.primary_validate.outcome }}" == "success" ]; then
@@ -462,9 +450,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           {
-            echo "## MacroX ${{ steps.meta.outputs.tag }} Release Summary"
+            echo "## MacroX ${{ steps.meta.outputs.tag }} Automatic Release Summary"
             echo ""
             echo "- **Release Status:** \`${BUILD_STATUS}\`"
+            echo "- **Commit:** \`${{ steps.meta.outputs.target_sha }}\`"
             echo "- **Asset:** \`${APK_NAME}\` (${APK_SIZE} bytes)"
             echo "- **Package ID:** \`com.aistudio.gamemacro.kqvnpx\`"
             echo "- **Version:** \`${APK_VER}\` (\`versionCode\` \`${APK_CODE}\`)"
@@ -484,32 +473,36 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Record fallback failure in GitHub Actions summary when both paths fail
-        if: failure() && steps.meta.outputs.tag != '' && steps.primary_validate.outcome != 'success'
+      - name: Record failure details in GitHub Actions summary
+        if: failure() && steps.meta.outputs.should_release == 'true'
         run: |
           {
-            echo "## MacroX ${{ steps.meta.outputs.tag }} Release Failed"
+            echo "## MacroX ${{ steps.meta.outputs.tag }} Automatic Release Failed"
             echo ""
-            echo "Both the primary Gradle release build and the \`apk/\` fallback validation failed."
+            echo "Publication was aborted because mandatory verification or APK validation failed."
             echo ""
             echo "### Primary Build Log Tail"
             echo '```text'
             tail -n 40 "${RUNNER_TEMP}/macrox-logs/primary-build.log" 2>/dev/null || echo "(no primary log)"
             echo '```'
-            echo ""
-            echo "### Fallback Validation Log"
-            echo '```text'
-            cat "${RUNNER_TEMP}/macrox-logs/fallback.log" 2>/dev/null || echo "(no fallback log)"
-            echo '```'
+            if [ -f "${RUNNER_TEMP}/macrox-logs/fallback.log" ]; then
+              echo ""
+              echo "### Fallback Validation Log"
+              echo '```text'
+              cat "${RUNNER_TEMP}/macrox-logs/fallback.log"
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Generate release notes from Git history
         id: notes
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           set -euo pipefail
           NOTES_FILE="${RUNNER_TEMP}/RELEASE_NOTES.md"
           python3 - \
             "${{ steps.meta.outputs.tag }}" \
+            "${{ steps.meta.outputs.target_sha }}" \
             "${{ steps.meta.outputs.prev_tag }}" \
             "${{ steps.artifact.outputs.apk_version_name }}" \
             "${{ steps.artifact.outputs.apk_version_code }}" \
@@ -524,6 +517,7 @@ jobs:
 
           (
               tag,
+              target_sha,
               prev_tag,
               version,
               version_code,
@@ -536,7 +530,8 @@ jobs:
               out_path,
           ) = sys.argv[1:]
 
-          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+          rev_range = f"{prev_tag}..{target_sha}" if prev_tag else target_sha
+          display_range = f"{prev_tag}..{tag}" if prev_tag else tag
           raw = subprocess.check_output(
               ["git", "log", rev_range, "--no-merges", "--pretty=format:%s (%h)"],
               text=True,
@@ -556,7 +551,7 @@ jobs:
                   improvements.append(line)
 
           if build_status == "Fresh Build":
-              status_line = "**Fresh Build**: APK generated successfully by Gradle."
+              status_line = "**Fresh Build**: APK generated automatically by Gradle after CI succeeded on `main`."
               verif_lines = [
                   "- Unit tests (`:app:testDebugUnitTest`): Passed",
                   "- Android Lint (`:app:lintRelease`): Passed",
@@ -564,14 +559,16 @@ jobs:
               ]
           else:
               status_line = (
-                  f"**Fallback Build**: Existing APK from the `apk/` directory (`{fallback_source}`) "
-                  f"was used because the primary build failed ({failure_reason})."
+                  f"**Fallback Build**: Exact-version pre-built release APK from `apk/` (`{fallback_source}`) "
+                  f"was used because `{failure_reason}`."
               )
               verif_lines = [
-                  f"- Primary Gradle pipeline status: Failed ({failure_reason})",
+                  "- Unit tests (`:app:testDebugUnitTest`): Passed",
+                  "- Android Lint (`:app:lintRelease`): Passed",
+                  f"- Primary Gradle release build status: Failed ({failure_reason})",
                   f"- Fallback asset source: `{fallback_source}` (verified release binary, NOT a freshly compiled build)",
                   "- Production certificate match & signature (`apksigner verify`): Passed",
-                  "- Package ID, versionCode, versionName & non-debuggable check (`aapt2 dump badging`): Passed",
+                  "- Exact versionName, versionCode, Package ID & non-debuggable check (`aapt2 dump badging`): Passed",
               ]
 
           lines = [
@@ -580,17 +577,18 @@ jobs:
               f"- **Build Status:** {status_line}",
               f"- **Version:** `{version}` (`versionCode` `{version_code}`)",
               f"- **Application ID:** `com.aistudio.gamemacro.kqvnpx`",
-              f"- **Commit Range:** `{rev_range}`",
+              f"- **Commit:** `{target_sha}`",
+              f"- **Commit Range:** `{display_range}`",
               "",
               "### New Features",
           ]
-          lines.extend([f"- {item}" for item in features] if features else ["- No new feature commits recorded in this tag range."])
+          lines.extend([f"- {item}" for item in features] if features else ["- No new feature commits recorded in this release range."])
 
           lines.extend(["", "### Bug Fixes"])
-          lines.extend([f"- {item}" for item in fixes] if fixes else ["- No dedicated bug-fix commits recorded in this tag range."])
+          lines.extend([f"- {item}" for item in fixes] if fixes else ["- No dedicated bug-fix commits recorded in this release range."])
 
           lines.extend(["", "### Improvements & Changes"])
-          lines.extend([f"- {item}" for item in improvements] if improvements else ["- No additional improvement commits recorded in this tag range."])
+          lines.extend([f"- {item}" for item in improvements] if improvements else ["- No additional improvement commits recorded in this release range."])
 
           lines.extend([
               "",
@@ -607,22 +605,48 @@ jobs:
           PY
           echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
+      - name: Create annotated Git tag & publish stable GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release create "${{ steps.meta.outputs.tag }}" \
+          TAG_NAME="${{ steps.meta.outputs.tag }}"
+          TARGET_SHA="${{ steps.meta.outputs.target_sha }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          VERSION_CODE="${{ steps.meta.outputs.version_code }}"
+
+          # Final race-condition guard before pushing tag or publishing release
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '$TAG_NAME' already exists. Aborting without overwriting."
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG_NAME}")" ]; then
+            echo "::error::Remote Git tag '$TAG_NAME' already exists. Aborting without overwriting."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "$TAG_NAME" "$TARGET_SHA" \
+            -m "MacroX ${TAG_NAME}" \
+            -m "MacroX-Version-Code: ${VERSION_CODE}" \
+            -m "MacroX-Version-Name: ${VERSION}"
+
+          git push origin "refs/tags/${TAG_NAME}"
+
+          gh release create "$TAG_NAME" \
             "${{ steps.artifact.outputs.apk_path }}" \
-            --title "MacroX v${{ steps.meta.outputs.version }}" \
+            --title "MacroX v${VERSION}" \
             --notes-file "${{ steps.notes.outputs.notes_file }}" \
             --verify-tag
 
       - name: Upload build and fallback logs
-        if: always()
+        if: always() && steps.meta.outputs.should_release == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: macrox-release-logs-${{ steps.meta.outputs.tag || github.ref_name }}
+          name: macrox-release-logs-${{ steps.meta.outputs.tag || github.event.workflow_run.head_sha }}
           if-no-files-found: ignore
           retention-days: 30
           path: |
@@ -642,7 +666,10 @@ jobs:
             else
               rm -f "${RUNNER_TEMP}/macrox-release.jks"
             fi
-            rm -f "${RUNNER_TEMP}"/MacroX-v*-release.apk "${RUNNER_TEMP}/RELEASE_NOTES.md"
+            rm -f "${RUNNER_TEMP}"/MacroX-v*-release.apk \
+              "${RUNNER_TEMP}/RELEASE_NOTES.md" \
+              "${RUNNER_TEMP}/existing-releases.json" \
+              "${RUNNER_TEMP}/CheckSigningKey.java"
             rm -rf "${RUNNER_TEMP}/macrox-logs"
           fi
           if [ "${{ steps.debug_keystore.outputs.created }}" == "true" ] && [ -n "${{ steps.debug_keystore.outputs.keystore_path }}" ]; then
