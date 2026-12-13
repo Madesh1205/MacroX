@@ -487,12 +487,20 @@ class AdbTlsClient(
             channel: String = "WIRELESS_ADB",
             fallbackApkPath: String? = null
         ): String {
-            // Bracket first character in `pkill -f` so `sh -c "... --nice-name=$processTag ..."`
-            // never matches and terminates its own launcher shell before app_process spawns.
-            val pkillPattern = if (processTag.length >= 2) {
-                "[${processTag.first()}]${processTag.drop(1)}"
+            // CRITICAL: Never embed the literal `processTag` in the `sh -c "..."` text alongside
+            // `pkill -f`, otherwise `pkill -f '[m]acrox_direct_helper'` matches `--nice-name=macrox_direct_helper`
+            // inside `sh -c`'s own /proc/<pid>/cmdline and kills the launcher shell before it runs.
+            val sanitizedTag = processTag.replace("'", "").replace("\"", "")
+            val splitIdx = (sanitizedTag.length / 2).coerceAtLeast(1).coerceAtMost(sanitizedTag.length)
+            val tagPartA = sanitizedTag.substring(0, splitIdx)
+            val tagPartB = sanitizedTag.substring(splitIdx)
+            val tagFirstChar = sanitizedTag.firstOrNull() ?: 'm'
+            val tagSetup = if (sanitizedTag.length >= 2) {
+                "P_A='$tagPartA'; P_B='$tagPartB'; P_TAG=\"\${P_A}\${P_B}\"; " +
+                    "P_PK=\"[$tagFirstChar]\${P_A#?}\${P_B}\"; " +
+                    "pkill -f \"\$P_PK\" >/dev/null 2>&1 || true; "
             } else {
-                processTag
+                "P_TAG='$sanitizedTag'; "
             }
             val safeFallbackApk = fallbackApkPath?.takeIf { it.isNotBlank() && !it.contains('\'') && !it.contains('"') }
             val fallbackClause = if (safeFallbackApk != null) {
@@ -505,12 +513,12 @@ class AdbTlsClient(
                 fallbackClause +
                 "[ -n \"\$APK\" ] || { echo $LAUNCH_MISSING_APK_MARKER; exit 4; }; " +
                 "IFS= read -r MACROX_TOK; " +
-                "pkill -f '$pkillPattern' >/dev/null 2>&1 || true; " +
+                tagSetup +
                 "NH=''; command -v nohup >/dev/null 2>&1 && NH=nohup; " +
-                "printf '%s\\n' \"\$MACROX_TOK\" | \$NH env CLASSPATH=\"\$APK\" app_process /system/bin " +
-                "--nice-name=$processTag $helperClass " +
+                "( printf '%s\\n' \"\$MACROX_TOK\" | \$NH env CLASSPATH=\"\$APK\" app_process /system/bin " +
+                "--nice-name=\"\$P_TAG\" $helperClass " +
                 "--daemon --bind 127.0.0.1 --port $ipcPort --stdin-auth --channel $channel " +
-                ">/dev/null 2>&1 & " +
+                ">/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 & " +
                 "echo $LAUNCH_OK_MARKER"
         }
 

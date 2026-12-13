@@ -6,6 +6,7 @@ import com.example.direct.DirectActivationChannel
 import com.example.direct.DirectConnectResult
 import com.example.direct.DirectEngine
 import com.example.direct.DirectEngineStatus
+import com.example.direct.DirectSessionRegistry
 import com.example.direct.adb.AdbKeyStore
 import com.example.direct.adb.AdbLaunchResult
 import com.example.direct.adb.AdbPairResult
@@ -100,7 +101,7 @@ class WirelessAdbActivationManager(
         }
 
         withContext(Dispatchers.IO) {
-            discovery.startDiscovery()
+            discovery.ensureDiscoveryRunning()
 
             val resolvedPairing = resolvePairingEndpoint(manualPairingEndpoint)
             if (resolvedPairing == null) {
@@ -178,7 +179,7 @@ class WirelessAdbActivationManager(
         }
 
         withContext(Dispatchers.IO) {
-            discovery.startDiscovery()
+            discovery.ensureDiscoveryRunning()
             val identity = runCatching { keyStore.getOrCreateIdentity() }.getOrElse { err ->
                 val msg = "Failed to load saved ADB identity: ${err.message ?: err.javaClass.simpleName}"
                 discovery.updatePhaseState(WirelessPairingPhase.FAILED, msg, msg)
@@ -274,8 +275,12 @@ class WirelessAdbActivationManager(
                 }
                 return DirectConnectResult.Connected(directEngine.status.value)
             }
+            val candidatePort = DirectSessionRegistry.latestSession.value
+                ?.takeIf { it.token == token }
+                ?.port
+                ?: ipcPort
             val attemptRes = directEngine.connect(
-                port = ipcPort,
+                port = candidatePort,
                 token = token,
                 channel = DirectActivationChannel.WIRELESS_ADB
             )

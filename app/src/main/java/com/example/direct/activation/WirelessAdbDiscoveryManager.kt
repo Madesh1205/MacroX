@@ -148,6 +148,14 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
         }
     }
 
+    fun ensureDiscoveryRunning() {
+        val current = _state.value
+        if (current.isScanning && pairingListener != null && connectListener != null) {
+            return
+        }
+        startDiscovery()
+    }
+
     fun stopDiscovery() {
         val manager = nsdManager
         pairingListener?.let { listener ->
@@ -215,17 +223,22 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                 val manager = nsdManager ?: return
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val cb = object : NsdManager.ServiceInfoCallback {
+                        @Volatile
+                        var lastResolvedEndpoint: String? = null
+
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = Unit
                         override fun onServiceUpdated(resolved: NsdServiceInfo) {
                             val chosen = selectBestAddress(resolved.hostAddresses) ?: return
                             val port = resolved.port
                             if (port > 0) {
-                                recordEndpoint(isPairing, formatEndpoint(chosen, port), resolved.serviceName)
+                                val ep = formatEndpoint(chosen, port)
+                                lastResolvedEndpoint = ep
+                                recordEndpoint(isPairing, ep, resolved.serviceName)
                             }
                         }
 
                         override fun onServiceLost() {
-                            clearEndpoint(isPairing, serviceInfo.serviceName)
+                            clearEndpoint(isPairing, serviceInfo.serviceName, lastResolvedEndpoint)
                         }
 
                         override fun onServiceInfoCallbackUnregistered() = Unit
@@ -374,9 +387,16 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
         }
     }
 
-    private fun clearEndpoint(isPairing: Boolean, lostServiceName: String? = null) {
+    private fun clearEndpoint(
+        isPairing: Boolean,
+        lostServiceName: String? = null,
+        lostEndpoint: String? = null
+    ) {
         _state.update { current ->
             if (isPairing) {
+                if (lostEndpoint != null && current.pairingEndpoint != null && current.pairingEndpoint != lostEndpoint) {
+                    return@update current
+                }
                 val activeName = activePairingServiceName
                 if (activeName != null && lostServiceName != null && activeName != lostServiceName) {
                     return@update current
@@ -384,6 +404,9 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
                 activePairingServiceName = null
                 current.copy(pairingEndpoint = null)
             } else {
+                if (lostEndpoint != null && current.connectEndpoint != null && current.connectEndpoint != lostEndpoint) {
+                    return@update current
+                }
                 val activeName = activeConnectServiceName
                 if (activeName != null && lostServiceName != null && activeName != lostServiceName) {
                     return@update current

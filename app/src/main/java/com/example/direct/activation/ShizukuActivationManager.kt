@@ -40,6 +40,8 @@ data class ShizukuStatusSnapshot(
     val isInstalled: Boolean = false,
     val isBinderRunning: Boolean = false,
     val isPermissionGranted: Boolean = false,
+    val shouldShowPermissionRationale: Boolean = false,
+    val isPreV11: Boolean = false,
     val shizukuUid: Int = -1,
     val isActivating: Boolean = false,
     val activationStage: String? = null,
@@ -47,7 +49,7 @@ data class ShizukuStatusSnapshot(
     val statusDetail: String = "Checking Shizuku status..."
 ) {
     val isReadyToActivate: Boolean
-        get() = isInstalled && isBinderRunning && isPermissionGranted
+        get() = isInstalled && isBinderRunning && isPermissionGranted && !isPreV11
 }
 
 /**
@@ -183,6 +185,7 @@ internal object SystemShizukuBindGateway : ShizukuBindGateway {
             fallbackApkPath = apkPath
         )
         var proc: moe.shizuku.server.IRemoteProcess? = null
+        var launchConfirmed = false
         return try {
             proc = service.newProcess(arrayOf("sh", "-c", script), null, null)
                 ?: return "Shizuku returned null remote process."
@@ -190,22 +193,43 @@ internal object SystemShizukuBindGateway : ShizukuBindGateway {
                 os.write("$token\n".toByteArray(Charsets.UTF_8))
                 os.flush()
             }
-            val stdout = runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(proc.inputStream).use { ins ->
-                    BufferedReader(InputStreamReader(ins, Charsets.UTF_8)).readText()
+
+            val stdoutBuf = StringBuilder()
+            val stderrBuf = StringBuilder()
+            val outThread = Thread({
+                runCatching {
+                    ParcelFileDescriptor.AutoCloseInputStream(proc.inputStream).use { ins ->
+                        BufferedReader(InputStreamReader(ins, Charsets.UTF_8)).use { reader ->
+                            stdoutBuf.append(reader.readText())
+                        }
+                    }
                 }
-            }.getOrDefault("")
-            val stderr = runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(proc.errorStream).use { err ->
-                    BufferedReader(InputStreamReader(err, Charsets.UTF_8)).readText()
+            }, "macrox-shizuku-stdout").apply { isDaemon = true; start() }
+
+            val errThread = Thread({
+                runCatching {
+                    ParcelFileDescriptor.AutoCloseInputStream(proc.errorStream).use { err ->
+                        BufferedReader(InputStreamReader(err, Charsets.UTF_8)).use { reader ->
+                            stderrBuf.append(reader.readText())
+                        }
+                    }
                 }
-            }.getOrDefault("")
-            runCatching { proc.waitForTimeout(3_000L, TimeUnit.MILLISECONDS.toString()) }
+            }, "macrox-shizuku-stderr").apply { isDaemon = true; start() }
+
+            runCatching { proc.waitForTimeout(3_500L, TimeUnit.MILLISECONDS.toString()) }
+            runCatching { outThread.join(1_500L) }
+            runCatching { errThread.join(500L) }
+
+            val stdout = stdoutBuf.toString()
+            val stderr = stderrBuf.toString()
 
             when {
                 stdout.contains(AdbTlsClient.LAUNCH_MISSING_APK_MARKER) ->
                     "Could not locate MacroX APK path via pm path inside Shizuku shell."
-                stdout.contains(AdbTlsClient.LAUNCH_OK_MARKER) -> null
+                stdout.contains(AdbTlsClient.LAUNCH_OK_MARKER) -> {
+                    launchConfirmed = true
+                    null
+                }
                 else -> {
                     val detail = (stderr.ifBlank { stdout }).trim().take(180)
                     if (detail.isNotEmpty()) {
@@ -218,7 +242,11 @@ internal object SystemShizukuBindGateway : ShizukuBindGateway {
         } catch (e: Throwable) {
             "Shizuku direct process launch failed: ${e.message ?: e.javaClass.simpleName}"
         } finally {
-            runCatching { proc?.destroy() }
+            // Only forcibly terminate remote shell when launch did NOT confirm,
+            // avoiding any signal/hangup risk to a freshly spawned background helper.
+            if (!launchConfirmed) {
+                runCatching { proc?.destroy() }
+            }
         }
     }
 }
@@ -292,9 +320,19 @@ class ShizukuActivationManager internal constructor(
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener { refreshStatus() }
     private val binderDeadListener = Shizuku.OnBinderDeadListener { refreshStatus() }
-    private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+    private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
-            refreshStatus()
+            val fresh = refreshStatus()
+            if (grantResult != PackageManager.PERMISSION_GRANTED && !fresh.isPermissionGranted) {
+                val msg = if (fresh.shouldShowPermissionRationale) {
+                    "Shizuku permission denied ('Don't ask again'). Open Shizuku -> Authorized applications -> enable MacroX."
+                } else {
+                    "Shizuku permission denied. Tap Grant Shizuku Permission and choose 'Allow all the time'."
+                }
+                _shizukuStatus.update { it.copy(lastError = msg) }
+            } else if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                _shizukuStatus.update { it.copy(lastError = null) }
+            }
         }
     }
 
@@ -337,8 +375,16 @@ class ShizukuActivationManager internal constructor(
 
     fun requestPermission(): Boolean {
         val status = refreshStatus()
-        if (!status.isBinderRunning) return false
+        if (!status.isBinderRunning || status.isPreV11) return false
         if (status.isPermissionGranted) return true
+        if (status.shouldShowPermissionRationale) {
+            _shizukuStatus.update {
+                it.copy(
+                    lastError = "Shizuku permission was previously denied. Open Shizuku -> Authorized applications -> enable MacroX."
+                )
+            }
+            return false
+        }
         return requestPermissionAction?.invoke() ?: false
     }
 
@@ -358,9 +404,18 @@ class ShizukuActivationManager internal constructor(
             _shizukuStatus.update { it.copy(isActivating = false, activationStage = null, lastError = msg) }
             return@withLock DirectConnectResult.Failed(msg)
         }
+        if (status.isPreV11) {
+            val msg = "Installed Shizuku version is too old (pre-v11). Update Shizuku from GitHub or Play Store."
+            _shizukuStatus.update { it.copy(isActivating = false, activationStage = null, lastError = msg) }
+            return@withLock DirectConnectResult.Failed(msg)
+        }
         if (!status.isPermissionGranted) {
-            requestPermission()
-            val msg = "Grant Shizuku permission when prompted, then tap Activate again."
+            val msg = if (status.shouldShowPermissionRationale) {
+                "Shizuku permission was denied ('Don't ask again'). Open Shizuku -> Authorized applications -> enable MacroX, then return here."
+            } else {
+                requestPermission()
+                "Grant Shizuku permission when prompted, then tap Activate again."
+            }
             _shizukuStatus.update { it.copy(isActivating = false, activationStage = null, lastError = msg) }
             return@withLock DirectConnectResult.Failed(msg)
         }
@@ -405,7 +460,8 @@ class ShizukuActivationManager internal constructor(
                     processSuffix = "direct_helper_$nonce",
                     stageLabel = "Retrying direct Shizuku UserService session...",
                     port = DirectEngineStatus.DEFAULT_IPC_PORT,
-                    token = token
+                    token = token,
+                    timeoutOverrideMs = minOf(bindTimeoutMs, 3_000L)
                 )
             }
 
@@ -506,7 +562,10 @@ class ShizukuActivationManager internal constructor(
             if (directEngine.status.value.isActive) {
                 return DirectConnectResult.Connected(directEngine.status.value)
             }
-            val candidatePort = DirectSessionRegistry.latestSession.value?.port ?: port
+            val candidatePort = DirectSessionRegistry.latestSession.value
+                ?.takeIf { it.token == token }
+                ?.port
+                ?: port
             val connectRes = directEngine.connect(
                 port = candidatePort,
                 token = token,
@@ -540,7 +599,8 @@ class ShizukuActivationManager internal constructor(
         processSuffix: String,
         stageLabel: String,
         port: Int,
-        token: String
+        token: String,
+        timeoutOverrideMs: Long = bindTimeoutMs
     ): BindAttemptResult {
         _shizukuStatus.update { it.copy(activationStage = stageLabel) }
 
@@ -577,14 +637,15 @@ class ShizukuActivationManager internal constructor(
             return BindAttemptResult(error = "Shizuku bindUserService failed: ${e.message ?: e.javaClass.simpleName}")
         }
 
-        val binder = withTimeoutOrNull(bindTimeoutMs) { binderDeferred.await() }
+        val effectiveTimeout = timeoutOverrideMs.coerceAtLeast(1L)
+        val binder = withTimeoutOrNull(effectiveTimeout) { binderDeferred.await() }
         if (binder == null) {
             // CRITICAL: Always unbind timed-out requests so ShizukuServiceConnections does not leak
             // a stale pending connection that blocks subsequent activations.
             runCatching { gateway.unbindUserService(args, conn, daemon) }
             clearActiveBindingRefs(conn)
             return BindAttemptResult(
-                error = "Timed out (${bindTimeoutMs / 1000}s) waiting for Shizuku UserService. Disable battery optimization for Shizuku & MacroX if it keeps restarting."
+                error = "Timed out (${(effectiveTimeout / 1000L).coerceAtLeast(1L)}s) waiting for Shizuku UserService. Disable battery optimization for Shizuku & MacroX if it keeps restarting."
             )
         }
 
@@ -632,15 +693,25 @@ class ShizukuActivationManager internal constructor(
     companion object {
         const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 47821
-        const val DEFAULT_BIND_TIMEOUT_MS = 6_000L
+        const val DEFAULT_BIND_TIMEOUT_MS = 4_000L
 
         private fun queryLiveStatus(context: Context): ShizukuStatusSnapshot {
             val installed = isShizukuAppInstalled(context)
             val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-            val granted = if (binderAlive) {
+            val preV11 = if (binderAlive) {
+                runCatching { Shizuku.isPreV11() }.getOrDefault(false)
+            } else {
+                false
+            }
+            val granted = if (binderAlive && !preV11) {
                 runCatching {
                     Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
                 }.getOrDefault(false)
+            } else {
+                false
+            }
+            val showRationale = if (binderAlive && !preV11 && !granted) {
+                runCatching { Shizuku.shouldShowRequestPermissionRationale() }.getOrDefault(false)
             } else {
                 false
             }
@@ -650,17 +721,22 @@ class ShizukuActivationManager internal constructor(
                 -1
             }
 
+            val uidText = if (uid >= 0) " (UID $uid)" else ""
             val detail = when {
                 !installed -> "Shizuku app is not installed on this device."
                 !binderAlive -> "Shizuku is installed, but its service is not running. Open Shizuku and start it first."
-                !granted -> "Shizuku is running (UID $uid). Grant MacroX permission to activate Direct Mode."
-                else -> "Shizuku ready (UID $uid). Tap Activate to start MacroX Direct Helper."
+                preV11 -> "Shizuku server is pre-v11 and unsupported. Update Shizuku to v11+ from GitHub or Play Store."
+                !granted && showRationale -> "Shizuku permission denied ('Don't ask again'). Open Shizuku -> Authorized applications -> enable MacroX."
+                !granted -> "Shizuku is running$uidText. Grant MacroX permission to activate Direct Mode."
+                else -> "Shizuku ready$uidText. Tap Activate to start MacroX Direct Helper."
             }
 
             return ShizukuStatusSnapshot(
                 isInstalled = installed,
                 isBinderRunning = binderAlive,
                 isPermissionGranted = granted,
+                shouldShowPermissionRationale = showRationale,
+                isPreV11 = preV11,
                 shizukuUid = uid,
                 statusDetail = detail
             )

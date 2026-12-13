@@ -164,7 +164,7 @@ object DirectHelperMain {
         )
 
         val exitLatch = CountDownLatch(1)
-        val server = DirectHelperServer(
+        var server = DirectHelperServer(
             port = port,
             sessionToken = token,
             capabilitiesProvider = {
@@ -200,11 +200,49 @@ object DirectHelperMain {
 
         val actualPort = try {
             server.start()
-        } catch (e: Throwable) {
-            System.err.println("MACROX_HELPER_ERROR: Failed to bind loopback IPC port $port: ${e.message}")
-            System.err.flush()
-            System.exit(3)
-            return
+        } catch (primaryErr: Throwable) {
+            if (port == 0) {
+                System.err.println("MACROX_HELPER_ERROR: Failed to bind loopback IPC port 0: ${primaryErr.message}")
+                System.err.flush()
+                System.exit(3)
+                return
+            }
+            val fallbackServer = DirectHelperServer(
+                port = 0,
+                sessionToken = token,
+                capabilitiesProvider = {
+                    val cal = touchSource.calibration
+                    DirectCapabilities(
+                        canCaptureRawTouch = cal != null && cal.isValid,
+                        canInjectDirectTouch = injector.isAvailable && (uid == 2000 || uid == 0),
+                        touchDevicePath = cal?.devicePath,
+                        axisMinX = cal?.minX ?: 0,
+                        axisMaxX = cal?.maxX ?: 0,
+                        axisMinY = cal?.minY ?: 0,
+                        axisMaxY = cal?.maxY ?: 0,
+                        helperUid = uid,
+                        helperPid = pid,
+                        bootId = bootId,
+                        protocolVersion = DirectIpcProtocol.PROTOCOL_VERSION,
+                        captureDiagnostic = touchSource.lastDiagnostic,
+                        injectDiagnostic = injector.diagnosticNote
+                    )
+                },
+                touchInjector = injector,
+                rawTouchSource = touchSource,
+                macroxRegisteredProvider = { registrationCoordinator.isRegistered },
+                onShutdownRequested = { exitLatch.countDown() }
+            )
+            try {
+                val fallbackPort = fallbackServer.start()
+                server = fallbackServer
+                fallbackPort
+            } catch (fallbackErr: Throwable) {
+                System.err.println("MACROX_HELPER_ERROR: Failed to bind loopback IPC port $port or ephemeral port: ${fallbackErr.message}")
+                System.err.flush()
+                System.exit(3)
+                return
+            }
         }
 
         boundPortRef.set(actualPort)

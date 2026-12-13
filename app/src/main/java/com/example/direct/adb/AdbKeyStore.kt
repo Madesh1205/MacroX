@@ -109,14 +109,21 @@ class AdbKeyStore(
         }
 
         fun signAdbAuthToken(tokenBytes: ByteArray): ByteArray {
-            val sig = Signature.getInstance("SHA1withRSA")
+            // AOSP adbd calls RSA_verify(NID_sha1, token, 20, ...) treating the 20-byte challenge
+            // as an already-computed SHA-1 digest rather than hashing it a second time.
+            val payload = SHA1_DIGEST_INFO_PREFIX + tokenBytes
+            val sig = Signature.getInstance("NONEwithRSA")
             sig.initSign(keyPair.private)
-            sig.update(tokenBytes)
+            sig.update(payload)
             return sig.sign()
         }
     }
 
     companion object {
+        private val SHA1_DIGEST_INFO_PREFIX = byteArrayOf(
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
+            0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14
+        )
         private const val ANDROID_PUBKEY_MODULUS_SIZE = 256 // 2048 bits
         private const val ANDROID_PUBKEY_MODULUS_WORDS = ANDROID_PUBKEY_MODULUS_SIZE / 4
 

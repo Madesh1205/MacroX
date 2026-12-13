@@ -542,6 +542,23 @@ private fun ShizukuChannelCard(
             }
         }
 
+        Spacer(Modifier.height(10.dp))
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = SurfaceSecondary,
+            border = BorderStroke(1.dp, SurfaceDivider),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = "OEM setup (Shizuku guide): Set Shizuku & MacroX battery to Unrestricted. " +
+                    "On Realme / OPPO (ColorOS), enable 'Disable permission monitoring' in Developer Options. " +
+                    "On Xiaomi (MIUI/HyperOS), enable 'USB debugging (Security settings)'.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                modifier = Modifier.padding(10.dp)
+            )
+        }
+
         Spacer(Modifier.height(14.dp))
 
         when {
@@ -561,6 +578,26 @@ private fun ShizukuChannelCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("activate_open_shizuku_button")
+                )
+            }
+            shizukuStatus.isPreV11 -> {
+                PrimaryPurpleButton(
+                    text = "Open Shizuku to Update (v11+ Required)",
+                    icon = Icons.Default.Settings,
+                    onClick = onOpenShizukuApp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("activate_update_shizuku_button")
+                )
+            }
+            !shizukuStatus.isPermissionGranted && shizukuStatus.shouldShowPermissionRationale -> {
+                PrimaryPurpleButton(
+                    text = "Open Shizuku to Allow MacroX",
+                    icon = Icons.Default.Settings,
+                    onClick = onOpenShizukuApp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("activate_shizuku_rationale_button")
                 )
             }
             !shizukuStatus.isPermissionGranted -> {

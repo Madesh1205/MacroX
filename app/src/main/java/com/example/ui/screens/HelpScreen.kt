@@ -300,7 +300,7 @@ fun HelpScreen(
                         steps = listOf(
                             TutorialStep(
                                 title = "Method A — Shizuku",
-                                detail = "1) Open the Shizuku app and start the Shizuku service first. 2) Return to MacroX Activation Center -> Shizuku tab. 3) Tap Grant Shizuku Permission -> Allow all the time. 4) Tap Activate via Shizuku."
+                                detail = "1) Open Shizuku and start its service first. 2) On Realme / OPPO (ColorOS), turn ON 'Disable permission monitoring' in Developer Options; on Xiaomi (MIUI/HyperOS), turn ON 'USB debugging (Security settings)'. 3) Return to Activation Center -> Shizuku tab, tap Grant Shizuku Permission -> Allow all the time, then tap Activate via Shizuku."
                             ),
                             TutorialStep(
                                 title = "Method B — USB ADB (PC)",
@@ -329,7 +329,7 @@ fun HelpScreen(
                     HelpFaqItem(
                         id = "shizuku_stuck",
                         question = "Why is Shizuku not activating or stuck connecting?",
-                        answer = "Open the Shizuku app and verify it says 'Shizuku is running' at the top. Then come back to Activation Center -> Shizuku tab, tap Grant Shizuku Permission (choose Allow all the time), and tap Activate via Shizuku. On MIUI/ColorOS/OneUI devices, set both Shizuku and MacroX battery optimization to Unrestricted so Android does not kill the service.",
+                        answer = "Open the Shizuku app and verify it says 'Shizuku is running' at the top. Then check: 1) On Realme / OPPO (ColorOS), enable 'Disable permission monitoring' at the bottom of Developer Options; on MIUI/HyperOS enable 'USB debugging (Security settings)'. 2) Set both Shizuku and MacroX battery optimization to Unrestricted. 3) If you previously tapped Deny, open Shizuku -> Authorized applications and enable MacroX manually.",
                         relatedTopic = HelpTopic.DIRECT_MODE
                     )
                 )

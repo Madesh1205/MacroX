@@ -55,9 +55,9 @@ object Spake2Protocol {
         encodeYSign(y, 0).let { decodePoint(it) }
     }
 
-    // BoringSSL kSpake25519M / RFC 9382 M & N compressed points
-    private val M_HEX = "d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf"
-    private val N_HEX = "d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab"
+    // BoringSSL crypto/curve25519/spake25519.c kM & kN (SHA-256 of "edwards25519 point generation seed (M/N)")
+    private val M_HEX = "5ada7e4bf6ddd9adb6626d32131c6b5c51a1e347a3478f53cfcf441b88eed12e"
+    private val N_HEX = "10e3df0ae37d8e7a99b5fe74b44672103dbddcbd06af680d71329a11693bc778"
 
     val M_POINT: EdwardsPoint by lazy { decodePoint(hexToBytes(M_HEX)) }
     val N_POINT: EdwardsPoint by lazy { decodePoint(hexToBytes(N_HEX)) }
@@ -142,17 +142,18 @@ object Spake2Protocol {
         private val peerName: ByteArray = if (role == Role.CLIENT) SERVER_NAME.toByteArray(Charsets.UTF_8) else CLIENT_NAME.toByteArray(Charsets.UTF_8),
         random: SecureRandom = SecureRandom()
     ) {
-        private val passwordScalarBytes: ByteArray
+        private val passwordHash: ByteArray
         private val passwordScalar: BigInteger
         private val privateScalarBytes: ByteArray
         private val privateScalar: BigInteger
         private var myMessage: ByteArray? = null
 
         init {
-            // BoringSSL SPAKE2_CTX_new: SHA-512(password) reduced mod L
+            // BoringSSL SPAKE2_CTX_new: store full 64-byte SHA-512(password) in ctx->password_hash
+            // and reduce it mod L via x25519_sc_reduce into ctx->password_scalar.
             val digest = MessageDigest.getInstance("SHA-512").digest(password)
+            passwordHash = digest
             passwordScalar = fromLittleEndian(digest).mod(L)
-            passwordScalarBytes = toLittleEndian32(passwordScalar)
 
             // BoringSSL SPAKE2_generate_msg: 32 random bytes clamped (x[0] &= 248, x[31] &= 63, x[31] |= 64)
             // Note: Clamping guarantees x is a multiple of cofactor 8 in the prime-order subgroup.
@@ -195,14 +196,14 @@ object Spake2Protocol {
                 Quad(peerName, myName, theirMsg, myMsg)
             }
 
-            // BoringSSL transcript: SHA512(len||alice || len||bob || len||X || len||Y || len||Z || len||w)
+            // BoringSSL transcript: SHA512(len||alice || len||bob || len||X || len||Y || len||Z || len||password_hash)
             val sha = MessageDigest.getInstance("SHA-512")
             updateLenPrefixed(sha, aliceName)
             updateLenPrefixed(sha, bobName)
             updateLenPrefixed(sha, aliceMsg)
             updateLenPrefixed(sha, bobMsg)
             updateLenPrefixed(sha, dhBytes)
-            updateLenPrefixed(sha, passwordScalarBytes)
+            updateLenPrefixed(sha, passwordHash)
             return sha.digest()
         }
 
