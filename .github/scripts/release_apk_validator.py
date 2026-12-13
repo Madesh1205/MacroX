@@ -108,21 +108,22 @@ def select_fallback_apk(apk_dir: Path, configured_name: str) -> Path:
     all_apks = sorted(p for p in apk_dir.iterdir() if p.is_file() and p.suffix.lower() == ".apk")
     if not all_apks:
         raise ValidationError(
-            f"No APK found in '{apk_dir}' (configured fallback '{configured_clean}' does not exist)."
+            f"No APK found in '{apk_dir}' of the tagged commit (configured fallback '{configured_clean}' does not exist)."
         )
     if len(all_apks) > 1:
         names = ", ".join(p.name for p in all_apks)
         raise ValidationError(
             f"Multiple APKs exist in '{apk_dir}' ({names}) and explicitly configured "
-            f"'{configured_clean}' was not found. Refusing to guess an arbitrary APK."
+            f"'{configured_clean}' was not found in the tagged commit. Refusing to guess an arbitrary APK."
         )
 
     single = all_apks[0]
     low_name = single.name.lower()
     if "debug" in low_name or "unsigned" in low_name:
         raise ValidationError(
-            f"Only '{single.name}' exists in '{apk_dir}', which is a debug/unsigned APK. "
-            "Refusing to publish as a production fallback."
+            f"Only '{single.name}' exists in '{apk_dir}', which is a debug/unsigned APK and cannot be published "
+            f"as a production fallback. Commit a genuinely signed release APK at '{apk_dir}/{configured_clean}' "
+            "in the tagged commit or resolve the primary build failure."
         )
     return single
 

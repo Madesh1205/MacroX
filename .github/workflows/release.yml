@@ -4,16 +4,27 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing version tag to build and release (e.g. v1.3.5 or v1.4.0)'
+        required: true
+        type: string
+      fallback_apk_filename:
+        description: 'Optional fallback APK filename in apk/ (defaults to FALLBACK_APK_FILENAME or MacroX-release.apk)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
-  FALLBACK_APK_FILENAME: ${{ vars.FALLBACK_APK_FILENAME || 'MacroX-release.apk' }}
+  DEFAULT_FALLBACK_APK_FILENAME: ${{ vars.FALLBACK_APK_FILENAME || 'MacroX-release.apk' }}
 
 jobs:
   release:
@@ -22,30 +33,47 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Check out tagged source with full history
+      - name: Check out repository with full Git tags and history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Validate tag format & prevent overwriting existing release
+      - name: Validate release tag, check out tagged commit & block duplicate releases
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_FALLBACK_NAME: ${{ inputs.fallback_apk_filename }}
         run: |
           set -euo pipefail
-          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ "$EVENT_NAME" == "workflow_dispatch" ]; then
+            TAG_NAME="$(printf '%s' "$INPUT_TAG" | xargs)"
+          else
+            TAG_NAME="${GITHUB_REF_NAME}"
+          fi
+
           if [[ ! "$TAG_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?)$ ]]; then
             echo "::error::Tag '$TAG_NAME' does not match semantic version pattern 'vX.Y.Z'."
             exit 1
           fi
           VERSION="${BASH_REMATCH[1]}"
 
+          # Ensure tag exists and check out the exact tagged commit so apk/ and Gradle match the tag
+          git fetch --tags --force --quiet origin || true
+          if ! git rev-parse -q --verify "refs/tags/${TAG_NAME}^{commit}" >/dev/null 2>&1; then
+            echo "::error::Git tag '$TAG_NAME' does not exist in the repository. Create and push tag '$TAG_NAME' before running this release workflow."
+            exit 1
+          fi
+          git checkout --detach "refs/tags/${TAG_NAME}^{commit}"
+          TARGET_SHA=$(git rev-parse HEAD)
+
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             echo "::error::GitHub Release '$TAG_NAME' already exists. Refusing to overwrite an existing release."
             exit 1
           fi
 
-          # Read versionCode & versionName from app/build.gradle.kts without modifying them
+          # Read versionCode & versionName from the tagged commit's app/build.gradle.kts
           GRADLE_INFO=$(python3 - <<'PY'
           import pathlib, re, sys
           text = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
@@ -61,7 +89,7 @@ jobs:
           VERSION_NAME="${GRADLE_INFO#*|}"
 
           if [ "$VERSION_NAME" != "$VERSION" ]; then
-            echo "::error::Tag version '$VERSION' does not match app/build.gradle.kts versionName '$VERSION_NAME'."
+            echo "::error::Tag version '$VERSION' does not match tagged app/build.gradle.kts versionName '$VERSION_NAME'."
             exit 1
           fi
           if [ "$VERSION_CODE" -lt 1 ]; then
@@ -72,8 +100,8 @@ jobs:
           # Find immediately preceding ancestor version tag and verify strictly increasing versionCode
           PREV_TAG=""
           PREV_CODE=0
-          if git rev-parse --verify "${GITHUB_SHA}^" >/dev/null 2>&1; then
-            PREV_TAG=$(git tag -l 'v*' --merged "${GITHUB_SHA}^" --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)
+          if git rev-parse --verify "${TARGET_SHA}^" >/dev/null 2>&1; then
+            PREV_TAG=$(git tag -l 'v*' --merged "${TARGET_SHA}^" --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)
           fi
           if [ -n "$PREV_TAG" ]; then
             FOUND_PREV=$(git show "$PREV_TAG:app/build.gradle.kts" 2>/dev/null | sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' | head -n 1 || true)
@@ -91,12 +119,19 @@ jobs:
             MIN_VERSION_CODE="$VERSION_CODE"
           fi
 
+          FALLBACK_NAME="$(printf '%s' "${INPUT_FALLBACK_NAME:-${DEFAULT_FALLBACK_APK_FILENAME}}" | xargs)"
+          if [ -z "$FALLBACK_NAME" ]; then
+            FALLBACK_NAME="MacroX-release.apk"
+          fi
+
           echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "min_version_code=$MIN_VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
-          echo "Validated release tag $TAG_NAME (versionName=$VERSION_NAME, versionCode=$VERSION_CODE, minVersionCode=$MIN_VERSION_CODE, previousTag=${PREV_TAG:-none})."
+          echo "fallback_apk_filename=$FALLBACK_NAME" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag $TAG_NAME @ ${TARGET_SHA:0:8} (versionName=$VERSION_NAME, versionCode=$VERSION_CODE, minVersionCode=$MIN_VERSION_CODE, fallback=$FALLBACK_NAME)."
 
       - name: Validate signing secrets (fail safely if missing)
         env:
@@ -106,15 +141,14 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          missing=0
+          missing=()
           for var in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
             if [ -z "${!var:-}" ]; then
-              echo "::error::Required GitHub Actions secret '$var' is missing or empty."
-              missing=1
+              missing+=("$var")
             fi
           done
-          if [ "$missing" -ne 0 ]; then
-            echo "::error::Aborting release because signing secrets are incomplete."
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "::error::Missing required GitHub Actions signing secret(s): ${missing[*]}. Configure them under Repository Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
@@ -130,7 +164,7 @@ jobs:
       - name: Ensure Gradle wrapper & validator script are executable
         run: chmod +x ./gradlew .github/scripts/release_apk_validator.py
 
-      - name: Decode & verify production keystore securely
+      - name: Decode & verify production keystore, alias, and key password
         id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -141,7 +175,10 @@ jobs:
           set -euo pipefail
           KEYSTORE_PATH="${RUNNER_TEMP}/macrox-release.jks"
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_PATH"
+          if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_PATH" 2>/dev/null; then
+            echo "::error::KEYSTORE_BASE64 is not valid Base64 data. Re-encode your .jks keystore without whitespace or line breaks."
+            exit 1
+          fi
           chmod 600 "$KEYSTORE_PATH"
 
           if [ ! -s "$KEYSTORE_PATH" ]; then
@@ -149,16 +186,50 @@ jobs:
             exit 1
           fi
 
-          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null 2>&1; then
-            echo "::error::Failed to verify keystore password or alias '$KEY_ALIAS' inside decoded keystore."
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass:env KEYSTORE_PASSWORD >/dev/null 2>&1; then
+            echo "::error::Failed to open decoded keystore. Check that KEYSTORE_PASSWORD is correct and KEYSTORE_BASE64 is a valid JKS/PKCS12 keystore."
             exit 1
           fi
 
           # app/build.gradle.kts preserves signingConfigs.release with keyAlias = "upload"
           if [ "$KEY_ALIAS" != "upload" ]; then
-            echo "::error::KEY_ALIAS must match signingConfigs.release in app/build.gradle.kts ('upload'). Update your keystore alias or check docs/GITHUB_RELEASES.md."
+            echo "::error::KEY_ALIAS is '$KEY_ALIAS', but app/build.gradle.kts signingConfigs.release requires keyAlias 'upload'."
             exit 1
           fi
+
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Keystore opened successfully, but alias '$KEY_ALIAS' was not found in the keystore."
+            exit 1
+          fi
+
+          # Verify KEY_PASSWORD using JVM KeyStore.getKey (matches Android Gradle Plugin for both PKCS12 & JKS)
+          KEY_CHECK_JAVA="${RUNNER_TEMP}/CheckSigningKey.java"
+          cat > "$KEY_CHECK_JAVA" <<'JAVA'
+          import java.io.File;
+          import java.security.Key;
+          import java.security.KeyStore;
+
+          public class CheckSigningKey {
+              public static void main(String[] args) throws Exception {
+                  File ksFile = new File(args[0]);
+                  String alias = args[1];
+                  char[] storePass = System.getenv("KEYSTORE_PASSWORD").toCharArray();
+                  char[] keyPass = System.getenv("KEY_PASSWORD").toCharArray();
+                  KeyStore ks = KeyStore.getInstance(ksFile, storePass);
+                  Key key = ks.getKey(alias, keyPass);
+                  if (key == null) {
+                      System.err.println("Null private key for alias: " + alias);
+                      System.exit(2);
+                  }
+              }
+          }
+          JAVA
+          if ! java "$KEY_CHECK_JAVA" "$KEYSTORE_PATH" "$KEY_ALIAS" >/dev/null 2>&1; then
+            rm -f "$KEY_CHECK_JAVA"
+            echo "::error::KEY_PASSWORD failed to unlock private key alias '$KEY_ALIAS'. For PKCS12 keystores, KEY_PASSWORD must equal KEYSTORE_PASSWORD; for JKS, verify the entry key password."
+            exit 1
+          fi
+          rm -f "$KEY_CHECK_JAVA"
 
           CERT_SHA256=$(python3 .github/scripts/release_apk_validator.py keystore-cert \
             --keystore "$KEYSTORE_PATH" \
@@ -167,7 +238,7 @@ jobs:
 
           echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
           echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
-          echo "Verified production keystore and alias '$KEY_ALIAS' (cert sha256=${CERT_SHA256})."
+          echo "Verified production keystore, alias '$KEY_ALIAS', and key password (cert sha256=${CERT_SHA256})."
 
       - name: Ensure Android SDK build-tools are ready
         id: sdk
@@ -268,13 +339,14 @@ jobs:
       # Fallback Release Path (runs ONLY if primary build/validation failed)
       # -----------------------------------------------------------------------
 
-      - name: "[Fallback] Select and validate existing release APK from apk/"
+      - name: "[Fallback] Select and validate existing release APK from tagged apk/"
         id: fallback
         if: steps.primary_validate.outcome != 'success'
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/macrox-logs"
           FB_LOG="${RUNNER_TEMP}/macrox-logs/fallback.log"
+          CONFIGURED_FB="${{ steps.meta.outputs.fallback_apk_filename }}"
 
           FAILURE_REASON="Unknown primary build failure"
           if [ "${{ steps.primary_tests.outcome }}" != "success" ]; then
@@ -289,12 +361,13 @@ jobs:
 
           {
             echo "=== [Fallback] Primary pipeline failed: $FAILURE_REASON ==="
-            echo "Inspecting apk/ directory (configured fallback filename: $FALLBACK_APK_FILENAME)..."
+            echo "Inspecting tagged commit apk/ directory (configured fallback filename: $CONFIGURED_FB)..."
+            ls -la apk/ || true
           } | tee "$FB_LOG"
 
           META_JSON=$(python3 .github/scripts/release_apk_validator.py select-fallback \
             --apk-dir "apk" \
-            --configured-name "$FALLBACK_APK_FILENAME" \
+            --configured-name "$CONFIGURED_FB" \
             --sdk-root "${{ steps.sdk.outputs.sdk_root }}" \
             --expected-version "${{ steps.meta.outputs.version }}" \
             --min-version-code "${{ steps.meta.outputs.min_version_code }}" \
@@ -383,7 +456,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record fallback failure in GitHub Actions summary when both paths fail
-        if: failure() && steps.primary_validate.outcome != 'success'
+        if: failure() && steps.meta.outputs.tag != '' && steps.primary_validate.outcome != 'success'
         run: |
           {
             echo "## MacroX ${{ steps.meta.outputs.tag }} Release Failed"
@@ -520,7 +593,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: macrox-release-logs-${{ github.ref_name }}
+          name: macrox-release-logs-${{ steps.meta.outputs.tag || github.ref_name }}
           if-no-files-found: ignore
           retention-days: 30
           path: |

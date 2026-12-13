@@ -53,7 +53,6 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.AEADBadTagException
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -212,15 +211,14 @@ class WirelessPairingAndShizukuTest {
             val adbTlsClient = AdbTlsClient { _, _, _ -> sharedTlsKeyMaterial }
 
             val serverCtx = buildServerSslContext(serverIdentity)
-            val serverSocket = (serverCtx.serverSocketFactory.createServerSocket(0, 1, InetAddress.getLoopbackAddress()) as SSLServerSocket).apply {
-                enabledProtocols = arrayOf("TLSv1.3")
+            val serverSocket = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
                 soTimeout = 5_000
             }
 
             // Round 1: Valid PIN -> Paired
             val expectedPin = "654321"
             val f1 = executor.submit<ByteArray?> {
-                acceptAndRunPairingServer(serverSocket, expectedPin, sharedTlsKeyMaterial)
+                acceptAndRunPairingServer(serverSocket, serverCtx, expectedPin, sharedTlsKeyMaterial)
             }
             val pairOk = adbTlsClient.pair(
                 host = "127.0.0.1",
@@ -237,7 +235,7 @@ class WirelessPairingAndShizukuTest {
 
             // Round 2: Wrong PIN -> Failed(isBadCode = true)
             val f2 = executor.submit<ByteArray?> {
-                acceptAndRunPairingServer(serverSocket, expectedPin, sharedTlsKeyMaterial)
+                acceptAndRunPairingServer(serverSocket, serverCtx, expectedPin, sharedTlsKeyMaterial)
             }
             val pairBad = adbTlsClient.pair(
                 host = "127.0.0.1",
@@ -274,12 +272,11 @@ class WirelessPairingAndShizukuTest {
             val clientIdentity = AdbKeyStore(File(tempDir, "c"), "macrox@c").getOrCreateIdentity()
             val serverIdentity = AdbKeyStore(File(tempDir, "s"), "adbd@s").getOrCreateIdentity()
             val ctx = buildServerSslContext(serverIdentity)
-            val srv = (ctx.serverSocketFactory.createServerSocket(0, 1, InetAddress.getLoopbackAddress()) as SSLServerSocket).apply {
-                enabledProtocols = arrayOf("TLSv1.3")
+            val srv = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
                 soTimeout = 5_000
             }
             val fut = executor.submit<ByteArray?> {
-                acceptAndRunPairingServer(srv, "246810", ByteArray(64) { 0x42 })
+                acceptAndRunPairingServer(srv, ctx, "246810", ByteArray(64) { 0x42 })
             }
             val res = client.pair("127.0.0.1", srv.localPort, "246810", clientIdentity, 5_000)
             fut.get(5, TimeUnit.SECONDS)
@@ -1023,11 +1020,52 @@ class WirelessPairingAndShizukuTest {
             com.example.direct.DirectSessionRegistry.clear()
             manager.close()
             freshServer?.stop()
-            staleServer?.stop()
+            staleServer.stop()
             directEngine.close()
         }
     }
 
+    @Test
+    fun adbTlsClient_pairSucceedsEvenWhenConscryptProviderIsInsertedAtPositionOne() {
+        val tempDir = Files.createTempDirectory("macrox_conscrypt_pair_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        val conscryptProvider = runCatching {
+            val cls = Class.forName("org.conscrypt.Conscrypt")
+            cls.getMethod("newProvider").invoke(null) as java.security.Provider
+        }.getOrNull()
+        val insertedName = if (conscryptProvider != null && java.security.Security.getProvider(conscryptProvider.name) == null) {
+            java.security.Security.insertProviderAt(conscryptProvider, 1)
+            conscryptProvider.name
+        } else {
+            null
+        }
+        try {
+            val clientIdentity = AdbKeyStore(File(tempDir, "c"), "macrox@c").getOrCreateIdentity()
+            val serverIdentity = AdbKeyStore(File(tempDir, "s"), "adbd@s").getOrCreateIdentity()
+            val sharedMaterial = ByteArray(64) { (0x5A xor it).toByte() }
+            val adbTlsClient = AdbTlsClient { _, _, _ -> sharedMaterial }
+
+            val serverCtx = buildServerSslContext(serverIdentity)
+            val serverSocket = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+                soTimeout = 5_000
+            }
+            val fut = executor.submit<ByteArray?> {
+                acceptAndRunPairingServer(serverSocket, serverCtx, "135790", sharedMaterial)
+            }
+            val res = adbTlsClient.pair("127.0.0.1", serverSocket.localPort, "135790", clientIdentity, 5_000)
+            val receivedPeer = fut.get(5, TimeUnit.SECONDS)
+            serverSocket.close()
+
+            assertTrue("Expected Paired under Conscrypt provider, got $res", res is AdbPairResult.Paired)
+            assertNotNull(receivedPeer)
+        } finally {
+            if (insertedName != null) {
+                java.security.Security.removeProvider(insertedName)
+            }
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Helpers for loopback TLS 1.3 pairing server
@@ -1052,44 +1090,55 @@ class WirelessPairingAndShizukuTest {
     }
 
     private fun acceptAndRunPairingServer(
-        serverSocket: SSLServerSocket,
+        serverSocket: ServerSocket,
+        serverCtx: SSLContext,
         expectedPin: String,
         exportedKey: ByteArray
     ): ByteArray? {
         return serverSocket.accept().use { raw ->
-            val ssl = raw as SSLSocket
-            ssl.useClientMode = false
-            ssl.wantClientAuth = true
-            ssl.startHandshake()
+            val ssl = (serverCtx.socketFactory.createSocket(
+                raw,
+                raw.inetAddress.hostAddress,
+                raw.port,
+                true
+            ) as SSLSocket).apply {
+                useClientMode = false
+                wantClientAuth = true
+                enabledProtocols = arrayOf("TLSv1.3")
+                soTimeout = 5_000
+                startHandshake()
+            }
 
-            val input = BufferedInputStream(ssl.inputStream)
-            val output = ssl.outputStream
+            ssl.use { tls ->
+                val input = BufferedInputStream(tls.inputStream)
+                val output = tls.outputStream
 
-            val pw = expectedPin.toByteArray(Charsets.UTF_8) + exportedKey
-            val bob = Spake2Protocol.Spake2Session(Spake2Protocol.Role.SERVER, pw)
+                val pw = expectedPin.toByteArray(Charsets.UTF_8) + exportedKey
+                val bob = Spake2Protocol.Spake2Session(Spake2Protocol.Role.SERVER, pw)
 
-            val clientSpake = AdbTlsClient.readPairingPacket(input, maxPayload = 1024)
-            val bobMsg = bob.generateMessage()
-            output.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_SPAKE2_MSG, bobMsg))
-            output.flush()
-
-            val shared = bob.processPeerMessage(clientSpake.payload)
-            val cipher = Spake2Protocol.Aes128GcmCipher(shared)
-
-            val clientPeerPkt = AdbTlsClient.readPairingPacket(input, maxPayload = 16_384)
-            return@use try {
-                val plainPeer = cipher.decrypt(clientPeerPkt.payload)
-                val ackPeer = Spake2Protocol.buildPeerInfo(
-                    Spake2Protocol.PEER_INFO_TYPE_ADB_DEVICE_GUID,
-                    "device-guid-test"
-                )
-                val encAck = cipher.encrypt(ackPeer)
-                output.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_PEER_INFO, encAck))
+                val clientSpake = AdbTlsClient.readPairingPacket(input, maxPayload = 1024)
+                val bobMsg = bob.generateMessage()
+                output.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_SPAKE2_MSG, bobMsg))
                 output.flush()
-                plainPeer
-            } catch (_: AEADBadTagException) {
-                // Simulate adbd closing stream on bad PIN / GCM auth tag failure
-                null
+
+                val shared = bob.processPeerMessage(clientSpake.payload)
+                val cipher = Spake2Protocol.Aes128GcmCipher(shared)
+
+                val clientPeerPkt = AdbTlsClient.readPairingPacket(input, maxPayload = 16_384)
+                return@use try {
+                    val plainPeer = cipher.decrypt(clientPeerPkt.payload)
+                    val ackPeer = Spake2Protocol.buildPeerInfo(
+                        Spake2Protocol.PEER_INFO_TYPE_ADB_DEVICE_GUID,
+                        "device-guid-test"
+                    )
+                    val encAck = cipher.encrypt(ackPeer)
+                    output.write(Spake2Protocol.encodePairingPacket(Spake2Protocol.PACKET_TYPE_PEER_INFO, encAck))
+                    output.flush()
+                    plainPeer
+                } catch (_: AEADBadTagException) {
+                    // Simulate adbd closing stream on bad PIN / GCM auth tag failure
+                    null
+                }
             }
         }
     }
