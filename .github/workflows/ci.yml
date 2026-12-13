@@ -34,6 +34,12 @@ jobs:
       - name: Set up Gradle & restore dependency cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Generate debug signing keystore
+        run: >-
+          keytool -genkeypair -v -keystore debug.keystore -storetype JKS -storepass android
+          -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048
+          -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
+
       - name: Ensure Gradle wrapper is executable
         run: chmod +x ./gradlew
 
