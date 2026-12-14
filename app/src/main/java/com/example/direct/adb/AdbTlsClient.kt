@@ -26,8 +26,15 @@ sealed class AdbPairResult {
 }
 
 sealed class AdbLaunchResult {
-    data object Launched : AdbLaunchResult()
-    data class Failed(val reason: String, val authRejected: Boolean = false) : AdbLaunchResult()
+    data class Launched(
+        val boundPort: Int? = null,
+        val diagnostic: String? = null
+    ) : AdbLaunchResult()
+    data class Failed(
+        val reason: String,
+        val authRejected: Boolean = false,
+        val isConnectError: Boolean = false
+    ) : AdbLaunchResult()
 }
 
 /**
@@ -169,7 +176,8 @@ class AdbTlsClient(
         processTag: String,
         ipcPort: Int,
         sessionToken: String,
-        timeoutMs: Int = 10_000
+        timeoutMs: Int = 10_000,
+        fallbackApkPath: String? = null
     ): AdbLaunchResult {
         if (port !in 1..65535) {
             return AdbLaunchResult.Failed("Invalid Wireless ADB connect port ($port).")
@@ -247,26 +255,37 @@ class AdbTlsClient(
                 )
             }
 
-            // 3. Execute POSIX shell launcher via shell,v2 (with legacy shell: fallback)
+            // 3. Execute POSIX shell launcher via shell,v2,raw (with legacy shell: fallback)
             val shellScript = buildHelperLaunchScript(
                 appPackage = appPackage,
                 helperClass = helperClass,
                 processTag = processTag,
-                ipcPort = ipcPort
+                ipcPort = ipcPort,
+                fallbackApkPath = fallbackApkPath
             )
-            val v2Outcome = runShellV2Command(inStream, outStream, shellScript, sessionToken)
+            val v2Outcome = runShellV2Command(inStream, outStream, shellScript, sessionToken, host, port)
             if (v2Outcome.tryLegacyFallback) {
-                runLegacyShellCommand(inStream, outStream, shellScript, sessionToken)
+                runLegacyShellCommand(inStream, outStream, shellScript, sessionToken, host, port)
             } else {
                 v2Outcome.result
             }
-        } catch (e: EOFException) {
+        } catch (e: java.net.ConnectException) {
             AdbLaunchResult.Failed(
-                reason = "Wireless ADB connection closed by device. Re-pair with a fresh 6-digit code if authorization expired.",
+                reason = "Could not connect to Wireless Debugging at $host:$port (${e.message ?: "connection refused"}). Wireless Debugging may have rotated its port.",
+                isConnectError = true
+            )
+        } catch (_: java.net.SocketTimeoutException) {
+            AdbLaunchResult.Failed(
+                reason = "Timed out communicating with Wireless Debugging at $host:$port. Ensure Wi-Fi and Wireless Debugging stay enabled.",
+                isConnectError = true
+            )
+        } catch (_: EOFException) {
+            AdbLaunchResult.Failed(
+                reason = "Wireless ADB connection closed by device ($host:$port). Re-pair with a fresh 6-digit code if authorization expired.",
                 authRejected = true
             )
         } catch (e: Throwable) {
-            AdbLaunchResult.Failed("Wireless ADB shell launch failed: ${e.message ?: e.javaClass.simpleName}")
+            AdbLaunchResult.Failed("Wireless ADB shell launch failed ($host:$port): ${e.message ?: e.javaClass.simpleName}")
         } finally {
             runCatching { sslSocket?.close() }
             runCatching { rawSocket.close() }
@@ -282,16 +301,20 @@ class AdbTlsClient(
         inStream: InputStream,
         outStream: OutputStream,
         shellScript: String,
-        sessionToken: String
+        sessionToken: String,
+        host: String,
+        port: Int
     ): ShellAttempt {
         val localId = 1
+        // Use `raw` so adbd allocates Unix pipes instead of a PTY (prevents PTY echo of the
+        // 256-bit stdin token and prevents PTY SIGHUP teardown when the ADB shell closes).
         writeAdbPacket(
             outStream,
             AdbPacket(
                 command = CMD_OPEN,
                 arg0 = localId,
                 arg1 = 0,
-                data = "shell,v2,TERM=dumb:$shellScript\u0000".toByteArray(Charsets.UTF_8)
+                data = "shell,v2,TERM=dumb,raw:$shellScript\u0000".toByteArray(Charsets.UTF_8)
             )
         )
 
@@ -340,28 +363,70 @@ class AdbTlsClient(
                         val outStr = outputText.toString()
                         if (outStr.contains(LAUNCH_MISSING_APK_MARKER)) {
                             writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
-                            return ShellAttempt(AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path."))
+                            return ShellAttempt(AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path ($host:$port)."))
+                        }
+                        if (hasCompleteFailureLine(outStr)) {
+                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            val detail = parseLaunchFailure(outStr, sessionToken) ?: "unknown error"
+                            return ShellAttempt(
+                                AdbLaunchResult.Failed("Direct Helper failed to start via Wireless ADB ($host:$port): $detail")
+                            )
                         }
                         if (outStr.contains(LAUNCH_OK_MARKER)) {
                             writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
-                            return ShellAttempt(AdbLaunchResult.Launched)
+                            return ShellAttempt(
+                                AdbLaunchResult.Launched(
+                                    boundPort = parseBoundPort(outStr),
+                                    diagnostic = parseLaunchDiagnostic(outStr, sessionToken)
+                                )
+                            )
                         }
                         if (parsed.exitCode != null) {
                             writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
-                            return if (parsed.exitCode == 0) {
-                                ShellAttempt(AdbLaunchResult.Launched)
+                            val failureDetail = parseLaunchFailure(outStr, sessionToken)
+                            return if (parsed.exitCode == 0 && failureDetail == null) {
+                                ShellAttempt(
+                                    AdbLaunchResult.Launched(
+                                        boundPort = parseBoundPort(outStr),
+                                        diagnostic = parseLaunchDiagnostic(outStr, sessionToken)
+                                    )
+                                )
                             } else {
-                                ShellAttempt(AdbLaunchResult.Failed("Shell exited (${parsed.exitCode}): ${outStr.trim().take(160)}"))
+                                val detail = failureDetail ?: redactSecret(outStr, sessionToken).trim().take(180)
+                                ShellAttempt(
+                                    AdbLaunchResult.Failed(
+                                        "Direct Helper launch exited (${parsed.exitCode}) on $host:$port: ${detail.ifEmpty { "no output" }}"
+                                    )
+                                )
                             }
                         }
                     }
                 }
                 CMD_CLSE -> {
                     val outStr = outputText.toString()
-                    return if (outStr.contains(LAUNCH_OK_MARKER)) {
-                        ShellAttempt(AdbLaunchResult.Launched)
-                    } else {
-                        ShellAttempt(AdbLaunchResult.Failed("Wireless ADB shell closed before helper launched."))
+                    val failureDetail = parseLaunchFailure(outStr, sessionToken)
+                    return when {
+                        failureDetail != null -> ShellAttempt(
+                            AdbLaunchResult.Failed("Direct Helper failed to start via Wireless ADB ($host:$port): $failureDetail")
+                        )
+                        outStr.contains(LAUNCH_OK_MARKER) -> ShellAttempt(
+                            AdbLaunchResult.Launched(
+                                boundPort = parseBoundPort(outStr),
+                                diagnostic = parseLaunchDiagnostic(outStr, sessionToken)
+                            )
+                        )
+                        else -> {
+                            val detail = redactSecret(outStr, sessionToken).trim().take(160)
+                            ShellAttempt(
+                                AdbLaunchResult.Failed(
+                                    if (detail.isNotEmpty()) {
+                                        "Wireless ADB shell closed before helper launched ($host:$port): $detail"
+                                    } else {
+                                        "Wireless ADB shell closed before helper launched ($host:$port)."
+                                    }
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -372,7 +437,9 @@ class AdbTlsClient(
         inStream: InputStream,
         outStream: OutputStream,
         shellScript: String,
-        sessionToken: String
+        sessionToken: String,
+        host: String,
+        port: Int
     ): AdbLaunchResult {
         val localId = 2
         writeAdbPacket(
@@ -393,7 +460,7 @@ class AdbTlsClient(
                     remoteId = pkt.arg0
                     break
                 }
-                CMD_CLSE -> return AdbLaunchResult.Failed("Device refused ADB shell stream.")
+                CMD_CLSE -> return AdbLaunchResult.Failed("Device refused ADB shell stream ($host:$port).")
             }
         }
 
@@ -417,19 +484,35 @@ class AdbTlsClient(
                     val outStr = outputText.toString()
                     if (outStr.contains(LAUNCH_MISSING_APK_MARKER)) {
                         writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
-                        return AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path.")
+                        return AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path ($host:$port).")
+                    }
+                    if (hasCompleteFailureLine(outStr)) {
+                        writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                        val detail = parseLaunchFailure(outStr, sessionToken) ?: "unknown error"
+                        return AdbLaunchResult.Failed("Direct Helper failed to start via Wireless ADB ($host:$port): $detail")
                     }
                     if (outStr.contains(LAUNCH_OK_MARKER)) {
                         writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
-                        return AdbLaunchResult.Launched
+                        return AdbLaunchResult.Launched(
+                            boundPort = parseBoundPort(outStr),
+                            diagnostic = parseLaunchDiagnostic(outStr, sessionToken)
+                        )
                     }
                 }
                 CMD_CLSE -> {
                     val outStr = outputText.toString()
-                    return if (outStr.contains(LAUNCH_OK_MARKER)) {
-                        AdbLaunchResult.Launched
-                    } else {
-                        AdbLaunchResult.Failed("ADB shell closed: ${outStr.trim().ifEmpty { "no helper output" }.take(160)}")
+                    val failureDetail = parseLaunchFailure(outStr, sessionToken)
+                    return when {
+                        failureDetail != null -> AdbLaunchResult.Failed(
+                            "Direct Helper failed to start via Wireless ADB ($host:$port): $failureDetail"
+                        )
+                        outStr.contains(LAUNCH_OK_MARKER) -> AdbLaunchResult.Launched(
+                            boundPort = parseBoundPort(outStr),
+                            diagnostic = parseLaunchDiagnostic(outStr, sessionToken)
+                        )
+                        else -> AdbLaunchResult.Failed(
+                            "ADB shell closed ($host:$port): ${redactSecret(outStr, sessionToken).trim().ifEmpty { "no helper output" }.take(160)}"
+                        )
                     }
                 }
             }
@@ -478,6 +561,52 @@ class AdbTlsClient(
 
         const val LAUNCH_OK_MARKER = "MACROX_HELPER_LAUNCHED"
         const val LAUNCH_MISSING_APK_MARKER = "MACROX_APK_MISSING"
+        const val LAUNCH_FAILED_PREFIX = "MACROX_HELPER_FAILED:"
+        const val LAUNCH_DIAG_PREFIX = "MACROX_HELPER_DIAG:"
+        const val HELPER_BOUND_PREFIX = "MACROX_HELPER_BOUND:"
+
+        internal fun parseBoundPort(output: String): Int? {
+            val idx = output.indexOf(HELPER_BOUND_PREFIX)
+            if (idx < 0) return null
+            val tail = output.substring(idx + HELPER_BOUND_PREFIX.length)
+            val digits = tail.takeWhile { it.isDigit() }
+            return digits.toIntOrNull()?.takeIf { it in 1024..65535 }
+        }
+
+        internal fun hasCompleteFailureLine(output: String): Boolean {
+            val idx = output.indexOf(LAUNCH_FAILED_PREFIX)
+            if (idx < 0) return false
+            return output.indexOf('\n', startIndex = idx) >= 0
+        }
+
+        internal fun parseLaunchFailure(output: String, secretToRedact: String? = null): String? {
+            val idx = output.indexOf(LAUNCH_FAILED_PREFIX)
+            if (idx < 0) return null
+            val rawLine = output.substring(idx + LAUNCH_FAILED_PREFIX.length)
+                .lineSequence()
+                .firstOrNull()
+                .orEmpty()
+                .trim()
+            val clean = redactSecret(rawLine, secretToRedact).take(240)
+            return clean.ifEmpty { "helper exited before binding loopback IPC" }
+        }
+
+        internal fun parseLaunchDiagnostic(output: String, secretToRedact: String? = null): String? {
+            val idx = output.indexOf(LAUNCH_DIAG_PREFIX)
+            if (idx < 0) return null
+            val rawLine = output.substring(idx + LAUNCH_DIAG_PREFIX.length)
+                .lineSequence()
+                .firstOrNull()
+                .orEmpty()
+                .trim()
+            val clean = redactSecret(rawLine, secretToRedact).take(220)
+            return clean.ifEmpty { null }
+        }
+
+        private fun redactSecret(text: String, secret: String?): String {
+            if (secret.isNullOrBlank()) return text
+            return text.replace(secret, "[REDACTED]")
+        }
 
         internal fun buildHelperLaunchScript(
             appPackage: String,
@@ -508,17 +637,71 @@ class AdbTlsClient(
             } else {
                 ""
             }
-            return "APK=\$(pm path $appPackage 2>/dev/null | grep -m1 base.apk | cut -d: -f2); " +
-                "[ -n \"\$APK\" ] || APK=\$(pm path $appPackage 2>/dev/null | head -n 1 | cut -d: -f2); " +
+            // Note: Avoid `exec 3<` (Android mksh sets FD_CLOEXEC on FDs >= 3) and instead use
+            // plain mode-0600 `<"$TF"` redirection with cleanup right before the launcher exits.
+            return "APK=\$(pm path $appPackage </dev/null 2>/dev/null | grep base.apk | head -n 1 | cut -d: -f2 | tr -d '\\r'); " +
+                "[ -n \"\$APK\" ] || APK=\$(pm path $appPackage </dev/null 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\\r'); " +
                 fallbackClause +
                 "[ -n \"\$APK\" ] || { echo $LAUNCH_MISSING_APK_MARKER; exit 4; }; " +
                 "IFS= read -r MACROX_TOK; " +
+                "MACROX_TOK=\$(printf '%s' \"\$MACROX_TOK\" | tr -d '\\r'); " +
                 tagSetup +
-                "NH=''; command -v nohup >/dev/null 2>&1 && NH=nohup; " +
-                "( printf '%s\\n' \"\$MACROX_TOK\" | \$NH env CLASSPATH=\"\$APK\" app_process /system/bin " +
+                "umask 077; " +
+                "TDIR=/data/local/tmp; [ -d \"\$TDIR\" ] && [ -w \"\$TDIR\" ] || TDIR=\"\${TMPDIR:-/tmp}\"; " +
+                "TF=\"\$TDIR/.mx_tok_\$\$\"; LF=\"\$TDIR/.mx_log_\$\$\"; " +
+                "printf '%s\\n' \"\$MACROX_TOK\" > \"\$TF\" || { echo ${LAUNCH_FAILED_PREFIX}tmp_write_failed; exit 5; }; " +
+                "trap '' HUP; " +
+                "DET=''; command -v setsid >/dev/null 2>&1 && DET='setsid '; " +
+                "command -v nohup >/dev/null 2>&1 && DET=\"\${DET}nohup \"; " +
+                "( trap '' HUP; export CLASSPATH=\"\$APK\"; exec \$DET app_process /system/bin " +
                 "--nice-name=\"\$P_TAG\" $helperClass " +
-                "--daemon --bind 127.0.0.1 --port $ipcPort --stdin-auth --channel $channel " +
-                ">/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 & " +
+                "--daemon --bind 127.0.0.1 --port $ipcPort --stdin-auth --channel $channel ) " +
+                "<\"\$TF\" >\"\$LF\" 2>&1 & " +
+                "HPID=\$!; " +
+                "SL='0.1'; MAX=50; sleep 0.1 2>/dev/null || { SL='1'; MAX=5; }; " +
+                "i=0; " +
+                "while [ \"\$i\" -lt \"\$MAX\" ]; do " +
+                "if grep -q '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null; then " +
+                "BOUND=\$(grep '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null | head -n 1 | tr -d '\\r'); " +
+                "rm -f \"\$TF\" \"\$LF\"; echo \"\$BOUND\"; echo $LAUNCH_OK_MARKER; exit 0; " +
+                "fi; " +
+                "if grep -q 'MACROX_HELPER_ERROR:' \"\$LF\" 2>/dev/null; then " +
+                "ERR=\$(head -n 4 \"\$LF\" 2>/dev/null | tr '\\r\\n' '  '); " +
+                "rm -f \"\$TF\" \"\$LF\"; echo \"${LAUNCH_FAILED_PREFIX}\$ERR\"; exit 6; " +
+                "fi; " +
+                "if ! kill -0 \"\$HPID\" 2>/dev/null; then " +
+                "wait \"\$HPID\" 2>/dev/null; RC=\$?; " +
+                "sleep \"\$SL\" 2>/dev/null || true; " +
+                "if grep -q '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null; then " +
+                "BOUND=\$(grep '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null | head -n 1 | tr -d '\\r'); " +
+                "rm -f \"\$TF\" \"\$LF\"; echo \"\$BOUND\"; echo $LAUNCH_OK_MARKER; exit 0; " +
+                "fi; " +
+                "if [ \"\$RC\" -ne 0 ] || [ -s \"\$LF\" ]; then " +
+                "ERR=\$(head -n 6 \"\$LF\" 2>/dev/null | tr '\\r\\n' '  '); " +
+                "rm -f \"\$TF\" \"\$LF\"; echo \"${LAUNCH_FAILED_PREFIX}exit=\$RC \${ERR:-no_stderr}\"; exit 6; " +
+                "fi; " +
+                "sleep 0.2 2>/dev/null || true; " +
+                "if grep -q '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null; then " +
+                "BOUND=\$(grep '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null | head -n 1 | tr -d '\\r'); " +
+                "rm -f \"\$TF\" \"\$LF\"; echo \"\$BOUND\"; echo $LAUNCH_OK_MARKER; exit 0; " +
+                "fi; " +
+                "if [ -s \"\$LF\" ]; then " +
+                "ERR=\$(head -n 6 \"\$LF\" 2>/dev/null | tr '\\r\\n' '  '); " +
+                "rm -f \"\$TF\" \"\$LF\"; echo \"${LAUNCH_FAILED_PREFIX}exit=0 \$ERR\"; exit 6; " +
+                "fi; " +
+                "break; " +
+                "fi; " +
+                "sleep \"\$SL\" 2>/dev/null || true; " +
+                "i=\$((i + 1)); " +
+                "done; " +
+                "if grep -q '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null; then " +
+                "BOUND=\$(grep '$HELPER_BOUND_PREFIX' \"\$LF\" 2>/dev/null | head -n 1 | tr -d '\\r'); " +
+                "rm -f \"\$TF\" \"\$LF\"; echo \"\$BOUND\"; echo $LAUNCH_OK_MARKER; exit 0; " +
+                "fi; " +
+                "DIAG=\$(head -n 6 \"\$LF\" 2>/dev/null | tr '\\r\\n' '  '); " +
+                "ALIVE=0; kill -0 \"\$HPID\" 2>/dev/null && ALIVE=1; " +
+                "rm -f \"\$TF\" \"\$LF\"; " +
+                "[ -n \"\$DIAG\" ] && echo \"${LAUNCH_DIAG_PREFIX}\$DIAG\" || echo \"${LAUNCH_DIAG_PREFIX}no_bound_marker(alive=\$ALIVE,det=\${DET:-none})\"; " +
                 "echo $LAUNCH_OK_MARKER"
         }
 

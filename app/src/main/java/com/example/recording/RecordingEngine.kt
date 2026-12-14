@@ -703,13 +703,13 @@ class RecordingEngine(
         fun extractDisplayX(event: MotionEvent, pointerIndex: Int): Float {
             val raw = runCatching { event.getRawX(pointerIndex) }.getOrDefault(Float.NaN)
             val x = runCatching { event.getX(pointerIndex) }.getOrDefault(0f)
-            return if (raw.isFinite() && (pointerIndex == 0 || raw != 0f || x == 0f)) raw else x
+            return if (raw.isFinite() && (raw != 0f || x == 0f)) raw else x
         }
 
         fun extractDisplayY(event: MotionEvent, pointerIndex: Int): Float {
             val raw = runCatching { event.getRawY(pointerIndex) }.getOrDefault(Float.NaN)
             val y = runCatching { event.getY(pointerIndex) }.getOrDefault(0f)
-            return if (raw.isFinite() && (pointerIndex == 0 || raw != 0f || y == 0f)) raw else y
+            return if (raw.isFinite() && (raw != 0f || y == 0f)) raw else y
         }
 
         fun normalizeStartTimes(strokes: List<GestureStroke>): List<GestureStroke> {

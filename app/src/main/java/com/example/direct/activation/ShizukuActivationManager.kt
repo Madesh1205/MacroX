@@ -216,22 +216,25 @@ internal object SystemShizukuBindGateway : ShizukuBindGateway {
                 }
             }, "macrox-shizuku-stderr").apply { isDaemon = true; start() }
 
-            runCatching { proc.waitForTimeout(3_500L, TimeUnit.MILLISECONDS.toString()) }
+            runCatching { proc.waitForTimeout(7_000L, TimeUnit.MILLISECONDS.toString()) }
             runCatching { outThread.join(1_500L) }
             runCatching { errThread.join(500L) }
 
             val stdout = stdoutBuf.toString()
             val stderr = stderrBuf.toString()
+            val launchFailure = AdbTlsClient.parseLaunchFailure(stdout, token)
 
             when {
                 stdout.contains(AdbTlsClient.LAUNCH_MISSING_APK_MARKER) ->
                     "Could not locate MacroX APK path via pm path inside Shizuku shell."
+                launchFailure != null ->
+                    "Shizuku Direct Helper failed to start: $launchFailure"
                 stdout.contains(AdbTlsClient.LAUNCH_OK_MARKER) -> {
                     launchConfirmed = true
                     null
                 }
                 else -> {
-                    val detail = (stderr.ifBlank { stdout }).trim().take(180)
+                    val detail = (stderr.ifBlank { stdout }).replace(token, "[REDACTED]").trim().take(180)
                     if (detail.isNotEmpty()) {
                         "Shizuku shell launch did not confirm startup: $detail"
                     } else {

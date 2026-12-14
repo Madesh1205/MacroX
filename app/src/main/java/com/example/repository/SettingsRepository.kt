@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.BuildConfig
 import com.example.direct.DirectActivationChannel
 import com.example.model.AppSettings
 import com.example.model.DockEdge
@@ -56,14 +57,19 @@ class SettingsRepository(private val context: Context) {
         val rawRecMode = prefs[Keys.RECORDING_MODE]?.let {
             runCatching { RecordingMode.valueOf(it) }.getOrNull()
         }
-        // Only allow ACCESSIBILITY_MOTION on API 34+
-        val safeRecMode = if (
-            rawRecMode == RecordingMode.ACCESSIBILITY_MOTION &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-        ) {
-            RecordingMode.ACCESSIBILITY_MOTION
-        } else {
-            RecordingMode.OVERLAY_CAPTURE
+        // Validate persisted recording mode against platform & feature support
+        val safeRecMode = when (rawRecMode) {
+            RecordingMode.DIRECT_CAPTURE -> if (BuildConfig.DIRECT_MODE_ENABLED) {
+                RecordingMode.DIRECT_CAPTURE
+            } else {
+                RecordingMode.OVERLAY_CAPTURE
+            }
+            RecordingMode.ACCESSIBILITY_MOTION -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                RecordingMode.ACCESSIBILITY_MOTION
+            } else {
+                RecordingMode.OVERLAY_CAPTURE
+            }
+            RecordingMode.OVERLAY_CAPTURE, null -> RecordingMode.OVERLAY_CAPTURE
         }
 
         val savedDockMacroId = prefs[Keys.ACTIVE_DOCK_MACRO_ID]?.takeIf { it > 0L }
@@ -122,13 +128,18 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun updatePreferredRecordingMode(mode: RecordingMode) {
-        val safeMode = if (
-            mode == RecordingMode.ACCESSIBILITY_MOTION &&
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-        ) {
-            RecordingMode.OVERLAY_CAPTURE
-        } else {
-            mode
+        val safeMode = when (mode) {
+            RecordingMode.DIRECT_CAPTURE -> if (BuildConfig.DIRECT_MODE_ENABLED) {
+                RecordingMode.DIRECT_CAPTURE
+            } else {
+                RecordingMode.OVERLAY_CAPTURE
+            }
+            RecordingMode.ACCESSIBILITY_MOTION -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                RecordingMode.ACCESSIBILITY_MOTION
+            } else {
+                RecordingMode.OVERLAY_CAPTURE
+            }
+            RecordingMode.OVERLAY_CAPTURE -> RecordingMode.OVERLAY_CAPTURE
         }
         context.settingsDataStore.edit { it[Keys.RECORDING_MODE] = safeMode.name }
     }

@@ -125,10 +125,14 @@ class WirelessAdbDiscoveryManager(private val context: Context) {
         }
         val manager = nsdManager ?: return
         stopDiscovery()
+        activePairingServiceName = null
+        activeConnectServiceName = null
 
         _state.update {
             it.copy(
                 isScanning = true,
+                pairingEndpoint = null,
+                connectEndpoint = null,
                 phase = if (it.isBusy) it.phase else WirelessPairingPhase.DISCOVERING,
                 lastError = null,
                 statusNote = "Scanning Wi-Fi for Android Wireless Debugging pairing & connect endpoints..."

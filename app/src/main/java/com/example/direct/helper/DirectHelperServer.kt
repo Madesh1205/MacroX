@@ -2,7 +2,7 @@ package com.example.direct.helper
 
 import com.example.direct.DirectCapabilities
 import com.example.direct.DirectTouchEventFrame
-import com.example.direct.capture.ProtocolBParser
+import com.example.direct.capture.MultiDeviceTouchParser
 import com.example.direct.capture.TouchAxisCalibration
 import com.example.direct.protocol.DirectIpcCommand
 import com.example.direct.protocol.DirectIpcProtocol
@@ -26,11 +26,18 @@ import java.util.concurrent.atomic.AtomicReference
  */
 interface RawTouchStreamSource {
     val calibration: TouchAxisCalibration?
+    val allCalibrations: List<TouchAxisCalibration>
+        get() = listOfNotNull(calibration)
     val lastDiagnostic: String
         get() = calibration?.let { "Touch device ${it.devicePath}" } ?: "Touch device unavailable."
 
     fun reprobeCalibration(): TouchAxisCalibration? = calibration
     fun startReading(onLine: (String) -> Unit, onError: (String) -> Unit): Boolean
+    fun startReadingEvents(
+        onBinaryEvent: (devicePath: String, type: Int, code: Int, value: Int, eventTimeMs: Long) -> Unit,
+        onLine: (String) -> Unit,
+        onError: (String) -> Unit
+    ): Boolean = startReading(onLine = onLine, onError = onError)
     fun stopReading()
 }
 
@@ -44,6 +51,9 @@ interface RawTouchStreamSource {
  * 4. Only the client actively performing an INJECT_GESTURE cancels active pointers on disconnect
  *    (read-only PING / GET_STATUS / heartbeat clients NEVER abort in-flight gestures).
  * 5. Supports live UPDATE_DISPLAY synchronization for mid-recording orientation/size changes.
+ * 6. Strictly writes and flushes `capture_started` ACK BEFORE forwarding any `TOUCH_FRAME` events
+ *    and guards capture teardown by socket ownership so a closing previous capture socket can
+ *    never tear down a newly started capture stream.
  */
 class DirectHelperServer(
     private val port: Int,
@@ -56,10 +66,11 @@ class DirectHelperServer(
 ) {
     private val running = AtomicBoolean(false)
     private val capturing = AtomicBoolean(false)
+    private val captureLifecycleLock = Any()
     private val serverSocketRef = AtomicReference<ServerSocket?>(null)
     private val captureWriterRef = AtomicReference<BufferedWriter?>(null)
     private val captureSocketRef = AtomicReference<Socket?>(null)
-    private val activeParserRef = AtomicReference<ProtocolBParser?>(null)
+    private val activeParserRef = AtomicReference<MultiDeviceTouchParser?>(null)
     private val clientExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "macrox-direct-ipc").apply { isDaemon = true }
     }
@@ -72,7 +83,8 @@ class DirectHelperServer(
 
     fun start(): Int {
         if (!running.compareAndSet(false, true)) return boundPort
-        val loopback = InetAddress.getLoopbackAddress()
+        // Explicitly bind IPv4 127.0.0.1 (never ::1-only) to match DirectEngineClient's 127.0.0.1 socket.
+        val loopback = InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1))
         val server = ServerSocket().apply {
             reuseAddress = true
             bind(InetSocketAddress(loopback, port), 16)
@@ -104,7 +116,7 @@ class DirectHelperServer(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        stopCaptureInternal()
+        stopCaptureInternal(expectedSocket = null)
         touchInjector.cancelAndReleaseAllPointers()
         runCatching { serverSocketRef.getAndSet(null)?.close() }
         clientExecutor.shutdownNow()
@@ -171,9 +183,12 @@ class DirectHelperServer(
 
                             DirectIpcCommand.START_CAPTURE -> {
                                 val source = rawTouchSource
-                                val cal = source?.calibration?.takeIf { it.isValid }
-                                    ?: source?.reprobeCalibration()?.takeIf { it.isValid }
-                                if (source == null || cal == null || !cal.isValid) {
+                                var validCals = source?.allCalibrations?.filter { it.isValid }.orEmpty()
+                                if (validCals.isEmpty() && source != null) {
+                                    source.reprobeCalibration()
+                                    validCals = source.allCalibrations.filter { it.isValid }
+                                }
+                                if (source == null || validCals.isEmpty()) {
                                     writeLineLocked(
                                         writer,
                                         DirectIpcProtocol.encodeErrorResponse(
@@ -183,59 +198,68 @@ class DirectHelperServer(
                                         )
                                     )
                                 } else {
-                                    stopCaptureInternal()
-                                    val parser = ProtocolBParser(
-                                        calibration = cal,
-                                        displayWidthPx = req.displayWidth,
-                                        displayHeightPx = req.displayHeight,
-                                        displayRotation = req.displayRotation
-                                    )
-                                    activeParserRef.set(parser)
-                                    captureWriterRef.set(writer)
-                                    captureSocketRef.set(socket)
-                                    isCaptureClient = true
-                                    socket.soTimeout = 0 // Long-lived streaming socket
-
-                                    val started = source.startReading(
-                                        onLine = { line ->
-                                            val frames = parser.feedLine(line)
-                                            for (frame in frames) {
-                                                sendTouchFrame(frame)
-                                            }
-                                        },
-                                        onError = { err ->
-                                            val wasCapturing = capturing.getAndSet(false)
-                                            val activeWriter = captureWriterRef.getAndSet(null)
-                                            activeParserRef.set(null)
-                                            val activeSock = captureSocketRef.getAndSet(null)
-                                            if (wasCapturing && activeWriter != null) {
-                                                runCatching {
-                                                    writeLineLocked(
-                                                        activeWriter,
-                                                        DirectIpcProtocol.encodeErrorResponse("CAPTURE_ERROR", err)
-                                                    )
-                                                }
-                                            }
-                                            runCatching { activeSock?.close() }
-                                        }
-                                    )
-                                    if (started) {
-                                        capturing.set(true)
-                                        writeLineLocked(writer, DirectIpcProtocol.encodeOkResponse("capture_started"))
-                                    } else {
-                                        isCaptureClient = false
-                                        captureWriterRef.set(null)
-                                        captureSocketRef.set(null)
-                                        activeParserRef.set(null)
-                                        writeLineLocked(
-                                            writer,
-                                            DirectIpcProtocol.encodeErrorResponse(
-                                                "CAPTURE_START_FAILED",
-                                                source.lastDiagnostic.ifBlank {
-                                                    "Failed to open passive touchscreen stream."
-                                                }
-                                            )
+                                    synchronized(captureLifecycleLock) {
+                                        stopCaptureInternalLocked(expectedSocket = null)
+                                        val parser = MultiDeviceTouchParser(
+                                            calibrations = validCals,
+                                            displayWidthPx = req.displayWidth,
+                                            displayHeightPx = req.displayHeight,
+                                            displayRotation = req.displayRotation
                                         )
+                                        // Keep capturing=false and captureWriterRef=null until AFTER
+                                        // capture_started ACK is written so early touch events during
+                                        // getevent startup NEVER corrupt the client's ACK handshake.
+                                        val started = source.startReadingEvents(
+                                            onBinaryEvent = { devicePath, type, code, value, eventTimeMs ->
+                                                val frames = parser.feedBinaryEvent(
+                                                    devicePath = devicePath,
+                                                    type = type,
+                                                    code = code,
+                                                    value = value,
+                                                    eventTimeMs = eventTimeMs
+                                                )
+                                                if (capturing.get()) {
+                                                    for (frame in frames) {
+                                                        sendTouchFrame(frame, expectedSocket = socket)
+                                                    }
+                                                }
+                                            },
+                                            onLine = { line ->
+                                                val frames = parser.feedLine(line)
+                                                if (capturing.get()) {
+                                                    for (frame in frames) {
+                                                        sendTouchFrame(frame, expectedSocket = socket)
+                                                    }
+                                                }
+                                            },
+                                            onError = { err ->
+                                                handleCaptureStreamError(socket, err)
+                                            }
+                                        )
+                                        if (started) {
+                                            socket.soTimeout = 0 // Long-lived streaming socket
+                                            synchronized(writer) {
+                                                activeParserRef.set(parser)
+                                                captureSocketRef.set(socket)
+                                                captureWriterRef.set(writer)
+                                                capturing.set(true)
+                                                isCaptureClient = true
+                                                writer.write(DirectIpcProtocol.encodeOkResponse("capture_started"))
+                                                writer.newLine()
+                                                writer.flush()
+                                            }
+                                        } else {
+                                            isCaptureClient = false
+                                            writeLineLocked(
+                                                writer,
+                                                DirectIpcProtocol.encodeErrorResponse(
+                                                    "CAPTURE_START_FAILED",
+                                                    source.lastDiagnostic.ifBlank {
+                                                        "Failed to open passive touchscreen stream."
+                                                    }
+                                                )
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -250,7 +274,7 @@ class DirectHelperServer(
                             }
 
                             DirectIpcCommand.STOP_CAPTURE -> {
-                                stopCaptureInternal()
+                                stopCaptureInternal(expectedSocket = null)
                                 writeLineLocked(writer, DirectIpcProtocol.encodeOkResponse("capture_stopped"))
                             }
 
@@ -302,7 +326,7 @@ class DirectHelperServer(
                             }
 
                             DirectIpcCommand.SHUTDOWN -> {
-                                stopCaptureInternal()
+                                stopCaptureInternal(expectedSocket = null)
                                 touchInjector.cancelAndReleaseAllPointers()
                                 writeLineLocked(writer, DirectIpcProtocol.encodeOkResponse("shutting_down"))
                                 runCatching { socket.close() }
@@ -318,7 +342,8 @@ class DirectHelperServer(
             // Client dropped or timed out
         } finally {
             if (isCaptureClient) {
-                stopCaptureInternal()
+                // Only tear down capture if THIS socket is still the active capture owner.
+                stopCaptureInternal(expectedSocket = socket)
             }
             // C1 FIX: ONLY cancel pointers if THIS socket was mid-injection when it dropped!
             // Read-only clients (PING / GET_STATUS / heartbeat / UPDATE_DISPLAY) must NEVER
@@ -330,17 +355,50 @@ class DirectHelperServer(
         }
     }
 
-    private fun sendTouchFrame(frame: DirectTouchEventFrame) {
+    private fun handleCaptureStreamError(ownerSocket: Socket, err: String) {
+        val activeWriter: BufferedWriter?
+        val activeSock: Socket?
+        val wasCapturing: Boolean
+        synchronized(captureLifecycleLock) {
+            if (captureSocketRef.get() !== ownerSocket) return
+            wasCapturing = capturing.getAndSet(false)
+            activeWriter = captureWriterRef.getAndSet(null)
+            activeParserRef.set(null)
+            activeSock = captureSocketRef.getAndSet(null)
+        }
+        if (wasCapturing && activeWriter != null) {
+            runCatching {
+                writeLineLocked(
+                    activeWriter,
+                    DirectIpcProtocol.encodeErrorResponse("CAPTURE_ERROR", err)
+                )
+            }
+        }
+        runCatching { activeSock?.close() }
+    }
+
+    private fun sendTouchFrame(frame: DirectTouchEventFrame, expectedSocket: Socket) {
+        if (!capturing.get()) return
+        if (captureSocketRef.get() !== expectedSocket) return
         val writer = captureWriterRef.get() ?: return
         val encoded = DirectIpcProtocol.encodeTouchFrameEvent(frame)
         runCatching {
             writeLineLocked(writer, encoded)
         }.onFailure {
-            stopCaptureInternal()
+            stopCaptureInternal(expectedSocket = expectedSocket)
         }
     }
 
-    private fun stopCaptureInternal() {
+    private fun stopCaptureInternal(expectedSocket: Socket?) {
+        synchronized(captureLifecycleLock) {
+            stopCaptureInternalLocked(expectedSocket)
+        }
+    }
+
+    private fun stopCaptureInternalLocked(expectedSocket: Socket?) {
+        if (expectedSocket != null && captureSocketRef.get() !== expectedSocket) {
+            return
+        }
         capturing.set(false)
         captureWriterRef.set(null)
         activeParserRef.set(null)

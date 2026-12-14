@@ -154,20 +154,33 @@ object AccessibilityServiceBridge {
 
     /**
      * Enables or disables Android 14+ (API 34+) AccessibilityService touchscreen motion capture
-     * idempotently. Always returns false on Android 10–13 where this platform API does not exist.
+     * idempotently and returns the full [MotionCaptureToggleResult] (including exact rejection
+     * reasons when registration fails).
      */
-    fun setTouchscreenMotionCapture(enabled: Boolean): Boolean {
+    fun setTouchscreenMotionCaptureDetailed(enabled: Boolean): MotionCaptureToggleResult {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             _isMotionCaptureActive.value = false
-            return false
+            return MotionCaptureToggleResult.Rejected(
+                "Android 14 (API 34+) is required for Accessibility Motion Capture."
+            )
         }
         val service = serviceRef?.get() ?: run {
             _isMotionCaptureActive.value = false
-            return false
+            return MotionCaptureToggleResult.Rejected(
+                "Accessibility Service is not connected. Enable MacroX Gesture Engine in Android Settings."
+            )
         }
-        val result = service.updateMotionEventCapture(enabled)
-        _isMotionCaptureActive.value = enabled && result
+        val result = service.updateMotionEventCaptureResult(enabled)
+        _isMotionCaptureActive.value = enabled && result is MotionCaptureToggleResult.Applied
         return result
+    }
+
+    /**
+     * Enables or disables Android 14+ (API 34+) AccessibilityService touchscreen motion capture
+     * idempotently. Always returns false on Android 10–13 where this platform API does not exist.
+     */
+    fun setTouchscreenMotionCapture(enabled: Boolean): Boolean {
+        return setTouchscreenMotionCaptureDetailed(enabled) is MotionCaptureToggleResult.Applied
     }
 
     /**
@@ -469,9 +482,12 @@ class GameMacroAccessibilityService : AccessibilityService() {
         return if (handled) true else super.onKeyEvent(event)
     }
 
+    internal fun updateMotionEventCaptureResult(enabled: Boolean): MotionCaptureToggleResult {
+        return motionCaptureController.setTouchscreenCaptureEnabled(enabled)
+    }
+
     internal fun updateMotionEventCapture(enabled: Boolean): Boolean {
-        val result = motionCaptureController.setTouchscreenCaptureEnabled(enabled)
-        return result is MotionCaptureToggleResult.Applied
+        return updateMotionEventCaptureResult(enabled) is MotionCaptureToggleResult.Applied
     }
 
     override fun onInterrupt() {

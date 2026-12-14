@@ -167,7 +167,22 @@ fun SettingsScreen(
                 SettingsSection(title = "Recording") {
                     Text("Preferred Capture Engine", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                     Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (BuildConfig.DIRECT_MODE_ENABLED) {
+                            FilterChip(
+                                selected = settings.preferredRecordingMode == RecordingMode.DIRECT_CAPTURE,
+                                onClick = { onSetPreferredRecordingMode(RecordingMode.DIRECT_CAPTURE) },
+                                label = { Text("Direct Mode") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PurpleSubtle,
+                                    selectedLabelColor = BrightPurple
+                                ),
+                                modifier = Modifier.testTag("settings_capture_direct")
+                            )
+                        }
                         FilterChip(
                             selected = settings.preferredRecordingMode == RecordingMode.OVERLAY_CAPTURE,
                             onClick = { onSetPreferredRecordingMode(RecordingMode.OVERLAY_CAPTURE) },
@@ -175,7 +190,8 @@ fun SettingsScreen(
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PurpleSubtle,
                                 selectedLabelColor = BrightPurple
-                            )
+                            ),
+                            modifier = Modifier.testTag("settings_capture_overlay")
                         )
                         FilterChip(
                             selected = settings.preferredRecordingMode == RecordingMode.ACCESSIBILITY_MOTION,
@@ -190,7 +206,8 @@ fun SettingsScreen(
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PurpleSubtle,
                                 selectedLabelColor = BrightPurple
-                            )
+                            ),
+                            modifier = Modifier.testTag("settings_capture_a11y")
                         )
                     }
 

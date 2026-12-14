@@ -235,16 +235,56 @@ class WirelessAdbActivationManager(
         val token = DirectIpcProtocol.generateSessionToken()
         val ipcPort = DirectEngineStatus.DEFAULT_IPC_PORT
 
-        val launchOutcome = adbClient.launchDirectHelper(
-            host = connectHost,
-            port = connectPort,
+        var activeConnectHost = connectHost
+        var activeConnectPort = connectPort
+        val fallbackApkPath = runCatching { appContext.applicationInfo?.sourceDir }.getOrNull()
+
+        var launchOutcome = adbClient.launchDirectHelper(
+            host = activeConnectHost,
+            port = activeConnectPort,
             identity = identity,
             appPackage = UsbAdbActivationHelper.APP_PACKAGE,
             helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
             processTag = UsbAdbActivationHelper.HELPER_PROCESS_TAG,
             ipcPort = ipcPort,
-            sessionToken = token
+            sessionToken = token,
+            timeoutMs = 15_000,
+            fallbackApkPath = fallbackApkPath
         )
+
+        // If auto-discovered Wireless Debugging port became stale (e.g. toggle rotated port),
+        // force a fresh mDNS scan once and retry if a live endpoint is found.
+        if (launchOutcome is AdbLaunchResult.Failed &&
+            launchOutcome.isConnectError &&
+            manualConnectEndpoint.isNullOrBlank()
+        ) {
+            discovery.updatePhaseState(
+                WirelessPairingPhase.CONNECTING_ADB,
+                "Refreshing Wireless Debugging port after $activeConnectHost:$activeConnectPort did not answer..."
+            )
+            discovery.startDiscovery()
+            val refreshed = resolveConnectEndpoint(null, fallbackHost)
+            if (refreshed != null && (refreshed.first != activeConnectHost || refreshed.second != activeConnectPort)) {
+                activeConnectHost = refreshed.first
+                activeConnectPort = refreshed.second
+                discovery.updatePhaseState(
+                    WirelessPairingPhase.LAUNCHING_HELPER,
+                    "Launching Direct Helper (UID 2000) via refreshed $activeConnectHost:$activeConnectPort..."
+                )
+                launchOutcome = adbClient.launchDirectHelper(
+                    host = activeConnectHost,
+                    port = activeConnectPort,
+                    identity = identity,
+                    appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                    helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                    processTag = UsbAdbActivationHelper.HELPER_PROCESS_TAG,
+                    ipcPort = ipcPort,
+                    sessionToken = token,
+                    timeoutMs = 15_000,
+                    fallbackApkPath = fallbackApkPath
+                )
+            }
+        }
 
         if (launchOutcome is AdbLaunchResult.Failed) {
             if (launchOutcome.authRejected) {
@@ -263,9 +303,15 @@ class WirelessAdbActivationManager(
             return DirectConnectResult.Failed(launchOutcome.reason)
         }
 
-        // DirectHelperMain detaches asynchronously via app_process; poll loopback IPC briefly until ready
+        val launchedInfo = launchOutcome as? AdbLaunchResult.Launched
+        val reportedBoundPort = launchedInfo?.boundPort
+        val launchDiag = launchedInfo?.diagnostic
+        val preferredIpcPort = reportedBoundPort ?: ipcPort
+
+        // DirectHelperMain detaches asynchronously via app_process; poll loopback IPC until ready
+        var lastAttemptedPort = preferredIpcPort
         var lastConnectRes: DirectConnectResult = DirectConnectResult.Failed("Timed out waiting for Direct Helper loopback IPC.")
-        for (attempt in 1..16) {
+        for (attempt in 1..32) {
             if (directEngine.status.value.isActive) {
                 onActivatedChannel(DirectActivationChannel.WIRELESS_ADB)
                 val msg = "Direct Mode active via Wireless ADB (UID ${directEngine.status.value.capabilities.helperUid})."
@@ -278,7 +324,8 @@ class WirelessAdbActivationManager(
             val candidatePort = DirectSessionRegistry.latestSession.value
                 ?.takeIf { it.token == token }
                 ?.port
-                ?: ipcPort
+                ?: preferredIpcPort
+            lastAttemptedPort = candidatePort
             val attemptRes = directEngine.connect(
                 port = candidatePort,
                 token = token,
@@ -297,8 +344,14 @@ class WirelessAdbActivationManager(
             delay(250L)
         }
 
-        val failMsg = (lastConnectRes as? DirectConnectResult.Failed)?.reason
-            ?: "Direct Helper launched, but loopback IPC verification failed."
+        val rawReason = (lastConnectRes as? DirectConnectResult.Failed)?.reason
+        val failMsg = formatHelperIpcTimeoutMessage(
+            connectHost = activeConnectHost,
+            connectPort = activeConnectPort,
+            helperIpcPort = lastAttemptedPort,
+            rawEngineReason = rawReason,
+            launchDiagnostic = launchDiag
+        )
         discovery.updatePhaseState(WirelessPairingPhase.FAILED, failMsg, failMsg)
         if (updateNotification) {
             notificationManager.showResultNotification(success = false, message = failMsg)
@@ -328,5 +381,30 @@ class WirelessAdbActivationManager(
             if (i < 31) delay(250L)
         }
         return null
+    }
+
+    companion object {
+        internal fun formatHelperIpcTimeoutMessage(
+            connectHost: String,
+            connectPort: Int,
+            helperIpcPort: Int,
+            rawEngineReason: String?,
+            launchDiagnostic: String? = null
+        ): String {
+            val parts = buildList {
+                if (!launchDiagnostic.isNullOrBlank()) {
+                    add("helper: $launchDiagnostic")
+                }
+                val cleanEngine = rawEngineReason?.trim().orEmpty()
+                if (cleanEngine.isNotEmpty() && cleanEngine != "Direct Helper did not respond on 127.0.0.1:$helperIpcPort.") {
+                    add("ipc: $cleanEngine")
+                }
+            }
+            val detailSuffix = if (parts.isNotEmpty()) " [${parts.joinToString("; ")}]" else ""
+            return "Wireless Debugging connected ($connectHost:$connectPort), but MacroX's internal Direct Helper " +
+                "did not respond on local loopback 127.0.0.1:$helperIpcPort$detailSuffix. " +
+                "Note: port $helperIpcPort is MacroX's internal helper IPC port (not Android's Wireless Debugging port). " +
+                "Keep Wireless Debugging enabled and tap Reconnect Direct Helper to retry."
+        }
     }
 }

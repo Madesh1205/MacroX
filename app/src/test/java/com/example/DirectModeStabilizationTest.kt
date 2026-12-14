@@ -20,8 +20,10 @@ import com.example.direct.PlaybackRouter
 import com.example.direct.RecordingFallbackHooks
 import com.example.direct.RecordingRouter
 import com.example.direct.activation.UsbAdbActivationHelper
+import com.example.direct.capture.MultiDeviceTouchParser
 import com.example.direct.capture.ProtocolBParser
 import com.example.direct.capture.TouchAxisCalibration
+import com.example.direct.capture.TouchscreenDeviceProber
 import com.example.direct.helper.BinderRegistrationCoordinator
 import com.example.direct.helper.DirectHelperMain
 import com.example.direct.helper.DirectHelperServer
@@ -331,14 +333,14 @@ class DirectModeStabilizationTest {
         val recordingEngine = RecordingEngine(clockProvider = { 1_000L })
         val hooks = RecordingHooksSpy()
 
-        // Start in Direct Passive on Android 12 (API 31)
-        val initial = router.resolvePipeline(RecordingMode.OVERLAY_CAPTURE, true, apiLevel = 31, accessibilityConnected = true)
+        // Start in explicit Direct Mode on Android 12 (API 31)
+        val initial = router.resolvePipeline(RecordingMode.DIRECT_CAPTURE, true, apiLevel = 31, accessibilityConnected = true)
         assertEquals(ActiveRecordingPipeline.DIRECT_PASSIVE, initial.pipeline)
-        router.applyPipelineHooks(isDirectPassive = true, fallbackMode = RecordingMode.OVERLAY_CAPTURE, hooks = hooks)
+        router.applyPipelineHooks(isDirectPassive = true, fallbackMode = RecordingMode.DIRECT_CAPTURE, hooks = hooks)
         assertEquals(1, hooks.directPassiveCalls)
         assertEquals(0, hooks.overlayEchoCalls)
 
-        recordingEngine.prepareSession(RecordingMode.OVERLAY_CAPTURE, 1080, 2400, 1)
+        recordingEngine.prepareSession(RecordingMode.DIRECT_CAPTURE, 1080, 2400, 1)
         recordingEngine.startRecording(1080, 2400, 1)
         router.forwardDirectFrame(recordingEngine, DirectTouchEventFrame(MotionEvent.ACTION_DOWN, 0, listOf(DirectPointerPoint(0, 200f, 300f)), 1_000L))
         router.forwardDirectFrame(recordingEngine, DirectTouchEventFrame(MotionEvent.ACTION_UP, 0, listOf(DirectPointerPoint(0, 200f, 300f)), 1_040L))
@@ -365,13 +367,13 @@ class DirectModeStabilizationTest {
         val recordingEngine = RecordingEngine(clockProvider = { 2_000L })
         val hooks = RecordingHooksSpy()
 
-        // Start in Direct Passive on Android 14+ (API 34) with ACCESSIBILITY_MOTION preferred
-        val initial = router.resolvePipeline(RecordingMode.ACCESSIBILITY_MOTION, true, apiLevel = 34, accessibilityConnected = true)
+        // Start in explicit Direct Mode on Android 14+ (API 34)
+        val initial = router.resolvePipeline(RecordingMode.DIRECT_CAPTURE, true, apiLevel = 34, accessibilityConnected = true)
         assertEquals(ActiveRecordingPipeline.DIRECT_PASSIVE, initial.pipeline)
-        router.applyPipelineHooks(isDirectPassive = true, fallbackMode = RecordingMode.ACCESSIBILITY_MOTION, hooks = hooks)
+        router.applyPipelineHooks(isDirectPassive = true, fallbackMode = RecordingMode.DIRECT_CAPTURE, hooks = hooks)
         assertEquals(1, hooks.directPassiveCalls)
 
-        recordingEngine.prepareSession(RecordingMode.ACCESSIBILITY_MOTION, 1080, 2400, 1)
+        recordingEngine.prepareSession(RecordingMode.DIRECT_CAPTURE, 1080, 2400, 1)
         recordingEngine.startRecording(1080, 2400, 1)
         router.forwardDirectFrame(recordingEngine, DirectTouchEventFrame(MotionEvent.ACTION_DOWN, 0, listOf(DirectPointerPoint(0, 400f, 500f)), 2_000L))
         router.forwardDirectFrame(recordingEngine, DirectTouchEventFrame(MotionEvent.ACTION_UP, 0, listOf(DirectPointerPoint(0, 400f, 500f)), 2_030L))
@@ -959,9 +961,408 @@ class DirectModeStabilizationTest {
             directModeFeatureEnabled = false
         )
 
+        val directDisabledDecision = recRouter.resolvePipeline(RecordingMode.DIRECT_CAPTURE, true, apiLevel = 31, accessibilityConnected = true)
+        assertEquals(ActiveRecordingPipeline.DIRECT_UNAVAILABLE, directDisabledDecision.pipeline)
         val recDecision = recRouter.resolvePipeline(RecordingMode.OVERLAY_CAPTURE, true, apiLevel = 31, accessibilityConnected = true)
         assertEquals(ActiveRecordingPipeline.OVERLAY_TOUCH_PAD, recDecision.pipeline)
         assertEquals(ActivePlaybackBackend.ACCESSIBILITY_GESTURE, playRouter.activeBackend())
+    }
+
+    // -------------------------------------------------------------------------
+    // 19–22. Direct Passive Recording Regression Fixes (ACK race, reconnect race,
+    //        multi-device emulator/phone routing, single-touch & Protocol A)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun directCapture_earlyTouchesDuringStartReading_neverCorruptCaptureStartedAck() = runBlocking {
+        val token = DirectIpcProtocol.generateSessionToken()
+        val lineEmitterRef = java.util.concurrent.atomic.AtomicReference<((String) -> Unit)?>(null)
+        val rawSource = object : RawTouchStreamSource {
+            override val calibration = TouchAxisCalibration("/dev/input/event4", 0, 1000, 0, 2000)
+            override fun startReading(onLine: (String) -> Unit, onError: (String) -> Unit): Boolean {
+                lineEmitterRef.set(onLine)
+                // Simulate finger lifting off the Record button INSIDE startReading()'s startup window
+                onLine("[    5.000000] EV_ABS ABS_MT_TRACKING_ID ffffffff")
+                onLine("[    5.000000] EV_KEY BTN_TOUCH UP")
+                onLine("[    5.000000] EV_SYN SYN_REPORT 00000000")
+                return true
+            }
+            override fun stopReading() {
+                lineEmitterRef.set(null)
+            }
+        }
+
+        val server = DirectHelperServer(
+            port = 0,
+            sessionToken = token,
+            capabilitiesProvider = { DirectCapabilities(canCaptureRawTouch = true, helperUid = 2000, bootId = "boot-ack") },
+            touchInjector = DirectTouchInjector(NoOpSink(), clockMs = { System.nanoTime() / 1_000_000L }),
+            rawTouchSource = rawSource
+        )
+        val port = server.start()
+        val client = DirectEngineClient(heartbeatIntervalMs = 0L, bootIdProvider = { "boot-ack" })
+
+        try {
+            assertTrue(client.connect(port, token, DirectActivationChannel.WIRELESS_ADB) is DirectConnectResult.Connected)
+            val received = CopyOnWriteArrayList<DirectTouchEventFrame>()
+            val tapLatch = CountDownLatch(2)
+
+            val startRes = client.startCapture(
+                displayWidth = 1000,
+                displayHeight = 2000,
+                displayRotation = Surface.ROTATION_0,
+                onFrame = { f ->
+                    received.add(f)
+                    tapLatch.countDown()
+                }
+            )
+            assertTrue("START_CAPTURE must succeed even when touches occur during startup", startRes.isSuccess)
+
+            val emit = lineEmitterRef.get()
+            emit?.invoke("[    5.100000] EV_ABS ABS_MT_SLOT 00000000")
+            emit?.invoke("[    5.100000] EV_ABS ABS_MT_TRACKING_ID 00000010")
+            emit?.invoke("[    5.100000] EV_ABS ABS_MT_POSITION_X 000001f4")
+            emit?.invoke("[    5.100000] EV_ABS ABS_MT_POSITION_Y 000003e8")
+            emit?.invoke("[    5.100000] EV_SYN SYN_REPORT 00000000")
+            emit?.invoke("[    5.150000] EV_ABS ABS_MT_TRACKING_ID ffffffff")
+            emit?.invoke("[    5.150000] EV_SYN SYN_REPORT 00000000")
+
+            assertTrue("Expected real DOWN + UP frames after capture_started", tapLatch.await(2, TimeUnit.SECONDS))
+            assertEquals(MotionEvent.ACTION_DOWN, received[0].actionMasked)
+            assertEquals(MotionEvent.ACTION_UP, received[1].actionMasked)
+        } finally {
+            client.close()
+            server.stop()
+        }
+    }
+
+    @Test
+    fun directCapture_restartingCapture_oldSocketCleanupNeverKillsNewCaptureStream() = runBlocking {
+        val token = DirectIpcProtocol.generateSessionToken()
+        val lineEmitterRef = java.util.concurrent.atomic.AtomicReference<((String) -> Unit)?>(null)
+        val rawSource = object : RawTouchStreamSource {
+            override val calibration = TouchAxisCalibration("/dev/input/event4", 0, 1000, 0, 2000)
+            override fun startReading(onLine: (String) -> Unit, onError: (String) -> Unit): Boolean {
+                lineEmitterRef.set(onLine)
+                return true
+            }
+            override fun stopReading() {
+                lineEmitterRef.set(null)
+            }
+        }
+
+        val server = DirectHelperServer(
+            port = 0,
+            sessionToken = token,
+            capabilitiesProvider = { DirectCapabilities(canCaptureRawTouch = true, helperUid = 2000, bootId = "boot-rec") },
+            touchInjector = DirectTouchInjector(NoOpSink(), clockMs = { System.nanoTime() / 1_000_000L }),
+            rawTouchSource = rawSource
+        )
+        val port = server.start()
+        val client = DirectEngineClient(heartbeatIntervalMs = 0L, bootIdProvider = { "boot-rec" })
+
+        try {
+            assertTrue(client.connect(port, token, DirectActivationChannel.WIRELESS_ADB) is DirectConnectResult.Connected)
+            assertTrue(client.startCapture(1000, 2000, Surface.ROTATION_0, onFrame = {}).isSuccess)
+
+            // Immediately restart capture (simulating pause/resume or hold-release -> recording transition)
+            val frames2 = CopyOnWriteArrayList<DirectTouchEventFrame>()
+            val latch2 = CountDownLatch(2)
+            assertTrue(
+                client.startCapture(
+                    displayWidth = 1000,
+                    displayHeight = 2000,
+                    displayRotation = Surface.ROTATION_0,
+                    onFrame = { f ->
+                        frames2.add(f)
+                        latch2.countDown()
+                    }
+                ).isSuccess
+            )
+            // Give old socket's finally block time to execute and verify it did NOT kill Capture #2
+            delay(100L)
+            val emit2 = lineEmitterRef.get()
+            assertNotNull("New capture stream must remain active after old socket closes", emit2)
+
+            emit2?.invoke("[    6.000000] EV_ABS ABS_MT_SLOT 00000000")
+            emit2?.invoke("[    6.000000] EV_ABS ABS_MT_TRACKING_ID 00000021")
+            emit2?.invoke("[    6.000000] EV_ABS ABS_MT_POSITION_X 0000012c")
+            emit2?.invoke("[    6.000000] EV_ABS ABS_MT_POSITION_Y 00000258")
+            emit2?.invoke("[    6.000000] EV_SYN SYN_REPORT 00000000")
+            emit2?.invoke("[    6.050000] EV_ABS ABS_MT_TRACKING_ID ffffffff")
+            emit2?.invoke("[    6.050000] EV_SYN SYN_REPORT 00000000")
+
+            assertTrue("Expected frames on second capture session", latch2.await(2, TimeUnit.SECONDS))
+            assertEquals(MotionEvent.ACTION_DOWN, frames2[0].actionMasked)
+            assertEquals(MotionEvent.ACTION_UP, frames2[1].actionMasked)
+        } finally {
+            client.close()
+            server.stop()
+        }
+    }
+
+    @Test
+    fun multiDeviceTouchProberAndStreamSource_discoversAllTouchscreensAndRoutesSecondaryDeviceTouches() {
+        val geteventPl = """
+            add device 1: /dev/input/event0
+              name:     "goldfish_rotary"
+              events:
+                REL (0002): 0008
+            add device 2: /dev/input/event1
+              name:     "uinput-fpc-fingerprint"
+              events:
+                ABS (0003): ABS_MT_POSITION_X     : value 0, min 0, max 100, fuzz 0, flat 0, resolution 0
+                            ABS_MT_POSITION_Y     : value 0, min 0, max 100, fuzz 0, flat 0, resolution 0
+              input props:
+                INPUT_PROP_DIRECT
+            add device 3: /dev/input/event2
+              name:     "virtio_input_multi_touch_1"
+              events:
+                ABS (0003): ABS_MT_SLOT           : value 0, min 0, max 10, fuzz 0, flat 0, resolution 0
+                            ABS_MT_POSITION_X     : value 0, min 0, max 32767, fuzz 0, flat 0, resolution 0
+                            ABS_MT_POSITION_Y     : value 0, min 0, max 32767, fuzz 0, flat 0, resolution 0
+              input props:
+                INPUT_PROP_DIRECT
+            add device 4: /dev/input/event5
+              name:     "qwerty2_single_touch"
+              events:
+                KEY (0001): BTN_TOUCH
+                ABS (0003): ABS_X                 : value 0, min 0, max 1000, fuzz 0, flat 0, resolution 0
+                            ABS_Y                 : value 0, min 0, max 2000, fuzz 0, flat 0, resolution 0
+              input props:
+                INPUT_PROP_DIRECT
+        """.trimIndent()
+
+        val allCals = TouchscreenDeviceProber.parseAllGetEventDevices(geteventPl)
+        assertEquals(3, allCals.size)
+        // Primary non-auxiliary direct multi-touch device MUST rank first over fingerprint/uinput!
+        assertEquals("/dev/input/event2", allCals[0].devicePath)
+        assertEquals("/dev/input/event1", allCals[1].devicePath)
+        assertEquals("/dev/input/event5", allCals[2].devicePath)
+
+        // MultiDeviceTouchParser routes single-touch touches arriving on /dev/input/event5 using event5 calibration
+        val multiParser = MultiDeviceTouchParser(allCals, displayWidthPx = 1000, displayHeightPx = 2000)
+        val recEngine = RecordingEngine(clockProvider = { 10_000L })
+        recEngine.prepareSession(RecordingMode.OVERLAY_CAPTURE, 1000, 2000, 1)
+        recEngine.startRecording(1000, 2000, 1)
+        val router = RecordingRouter(StubDirectEngine(active = true), directModeFeatureEnabled = true)
+
+        val lines = listOf(
+            // Non-touch device line (AOSP timestamp-first format) must be ignored
+            "[  10.000000] /dev/input/event0: EV_REL       REL_WHEEL            00000001",
+            // Single-touch swipe on /dev/input/event5 using AOSP `[ts] /dev/input/eventX:` format
+            "[  10.000000] /dev/input/event5: EV_ABS       ABS_X                0000012c", // 300
+            "[  10.000000] /dev/input/event5: EV_ABS       ABS_Y                00000190", // 400
+            "[  10.000000] /dev/input/event5: EV_KEY       BTN_TOUCH            DOWN",
+            "[  10.000000] /dev/input/event5: EV_SYN       SYN_REPORT           00000000",
+            // Also verify device-prefix-first format works interchangeably
+            "/dev/input/event5: [  10.050000] EV_ABS       ABS_X                00000258", // 600
+            "/dev/input/event5: [  10.050000] EV_ABS       ABS_Y                00000320", // 800
+            "/dev/input/event5: [  10.050000] EV_SYN       SYN_REPORT           00000000",
+            "[  10.100000] /dev/input/event5: EV_KEY       BTN_TOUCH            UP",
+            "[  10.100000] /dev/input/event5: EV_SYN       SYN_REPORT           00000000"
+        )
+        for (line in lines) {
+            for (frame in multiParser.feedLine(line)) {
+                router.forwardDirectFrame(recEngine, frame)
+            }
+        }
+        assertEquals("Single-touch gesture on secondary device must finalize and record", 1, recEngine.state.value.strokeCount)
+        val macro = recEngine.stopAndBuildMacro("SingleTouchTest")
+        assertNotNull(macro)
+        assertEquals(300f, macro!!.strokes[0].points.first().x, 1.5f)
+        assertEquals(400f, macro.strokes[0].points.first().y, 1.5f)
+        assertEquals(600f, macro.strokes[0].points.last().x, 1.5f)
+        assertEquals(800f, macro.strokes[0].points.last().y, 1.5f)
+
+        // Verify GetEventTouchStreamSource ignores unrelated non-touch Permission denied in multi-device mode
+        val pipeOut = PipedOutputStream()
+        val pipeIn = PipedInputStream(pipeOut)
+        val capturedArg = CopyOnWriteArrayList<String>()
+        val forwardedLines = CopyOnWriteArrayList<String>()
+        val lineLatch = CountDownLatch(1)
+        val proc = FakePipeProcess(pipeIn)
+        val multiSource = GetEventTouchStreamSource(
+            initialProbe = TouchProbeResult(allCals.first(), "multi", allCals),
+            processStarter = { arg ->
+                capturedArg.add(arg)
+                proc
+            },
+            startupVerifyMs = 40L
+        )
+        assertTrue(
+            multiSource.startReading(
+                onLine = { l ->
+                    forwardedLines.add(l)
+                    if (l.contains("ABS_X")) lineLatch.countDown()
+                },
+                onError = {}
+            )
+        )
+        assertEquals("Multi-device mode must invoke getevent -lt with blank device arg", "", capturedArg.first())
+        pipeOut.write("could not open /dev/input/event0, Permission denied\n".toByteArray(Charsets.UTF_8))
+        pipeOut.write("/dev/input/event5: [  10.000000] EV_ABS ABS_X 0000012c\n".toByteArray(Charsets.UTF_8))
+        pipeOut.flush()
+        assertTrue("Stream must stay alive after unrelated /dev/input/event0 denial", lineLatch.await(2, TimeUnit.SECONDS))
+        multiSource.stopReading()
+    }
+
+    @Test
+    fun protocolBParser_supportsProtocolASynMtReportAndDockFilterDropsReleaseSentinel() {
+        val cal = TouchAxisCalibration("/dev/input/event2", 0, 1000, 0, 2000)
+        val parser = ProtocolBParser(cal, 1000, 2000, Surface.ROTATION_0)
+        val recEngine = RecordingEngine(clockProvider = { 20_000L })
+        recEngine.prepareSession(RecordingMode.OVERLAY_CAPTURE, 1000, 2000, 1)
+        recEngine.startRecording(1000, 2000, 1)
+        val router = RecordingRouter(StubDirectEngine(active = true), directModeFeatureEnabled = true)
+
+        val protoALines = listOf(
+            "[  20.000000] EV_ABS ABS_MT_POSITION_X 000000c8", // 200
+            "[  20.000000] EV_ABS ABS_MT_POSITION_Y 00000190", // 400
+            "[  20.000000] EV_SYN SYN_MT_REPORT 00000000",
+            "[  20.000000] EV_SYN SYN_REPORT 00000000",
+            "[  20.060000] EV_ABS ABS_MT_POSITION_X 000001f4", // 500
+            "[  20.060000] EV_ABS ABS_MT_POSITION_Y 000003e8", // 1000
+            "[  20.060000] EV_SYN SYN_MT_REPORT 00000000",
+            "[  20.060000] EV_SYN SYN_REPORT 00000000",
+            // Empty SYN_MT_REPORT followed by SYN_REPORT signals all contacts lifted in Protocol A
+            "[  20.120000] EV_SYN SYN_MT_REPORT 00000000",
+            "[  20.120000] EV_SYN SYN_REPORT 00000000"
+        )
+        val frames = protoALines.flatMap { parser.feedLine(it) }
+        assertEquals(3, frames.size)
+        assertEquals(MotionEvent.ACTION_DOWN, frames[0].actionMasked)
+        assertEquals(MotionEvent.ACTION_MOVE, frames[1].actionMasked)
+        assertEquals(MotionEvent.ACTION_UP, frames[2].actionMasked)
+        frames.forEach { router.forwardDirectFrame(recEngine, it) }
+        assertEquals(1, recEngine.state.value.strokeCount)
+
+        // Verify DirectDockTouchFilter cleanly drops ALL_TOUCH_RELEASED sentinel (-1)
+        val dockFilter = DirectDockTouchFilter()
+        val sentinel = DirectTouchEventFrame(
+            actionMasked = MotionEvent.ACTION_UP,
+            actionIndex = 0,
+            pointers = listOf(DirectPointerPoint(ProtocolBParser.ALL_TOUCH_RELEASED_POINTER_ID, -1f, -1f)),
+            eventTimeMs = 20_200L
+        )
+        assertNull(dockFilter.filter(sentinel, DockScreenBounds(0, 0, 200, 80)))
+    }
+
+    @Test
+    fun directCapture_unbufferedBinaryEvdevStream_recordsSingleTapImmediatelyWithoutPipeBuffering() = runBlocking {
+        // Build raw 64-bit Linux struct input_event packets (24 bytes each, total ~144 bytes — far below
+        // libc's 4KB pipe buffer, proving direct /dev/input/eventX binary reads deliver immediately).
+        val cal = TouchAxisCalibration("/dev/input/event4", 0, 1000, 0, 2000)
+
+        fun encode64(sec: Long, usec: Long, type: Int, code: Int, value: Int): ByteArray {
+            val buf = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.putLong(sec)
+            buf.putLong(usec)
+            buf.putShort(type.toShort())
+            buf.putShort(code.toShort())
+            buf.putInt(value)
+            return buf.array()
+        }
+
+        // Verify 32-bit 16-byte struct input_event decoder directly
+        val raw32 = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(12).putInt(345_000).putShort(0x03).putShort(0x35).putInt(777).array()
+        var decoded32Count = 0
+        var decoded32Time = 0L
+        var decoded32Type = 0
+        var decoded32Code = 0
+        var decoded32Val = 0
+        decoded32Count = com.example.direct.helper.EvdevBinaryDecoder.decodePackets(
+            buffer = raw32,
+            bytesRead = raw32.size,
+            is64Bit = false
+        ) { t, c, v, ms ->
+            decoded32Type = t
+            decoded32Code = c
+            decoded32Val = v
+            decoded32Time = ms
+        }
+        assertEquals(1, decoded32Count)
+        assertEquals(12_345L, decoded32Time)
+        assertEquals(0x03, decoded32Type)
+        assertEquals(0x35, decoded32Code)
+        assertEquals(777, decoded32Val)
+
+        val pipeIn = PipedInputStream()
+        val pipeOut = PipedOutputStream(pipeIn)
+        val source = GetEventTouchStreamSource(
+            initialProbe = TouchProbeResult(cal, "ok", listOf(cal)),
+            binaryStreamOpener = { path ->
+                assertEquals("/dev/input/event4", path)
+                pipeIn
+            },
+            is64BitArch = true
+        )
+
+        val token = DirectIpcProtocol.generateSessionToken()
+        val server = DirectHelperServer(
+            port = 0,
+            sessionToken = token,
+            capabilitiesProvider = {
+                DirectCapabilities(
+                    canCaptureRawTouch = true,
+                    canInjectDirectTouch = true,
+                    touchDevicePath = "/dev/input/event4",
+                    helperUid = 2000,
+                    helperPid = 1234,
+                    bootId = "boot-bin"
+                )
+            },
+            touchInjector = DirectTouchInjector(NoOpSink(), clockMs = { System.nanoTime() / 1_000_000L }),
+            rawTouchSource = source
+        )
+        val port = server.start()
+        val engine = DirectEngineClient(heartbeatIntervalMs = 0L, bootIdProvider = { "boot-bin" })
+        val recordingEngine = RecordingEngine(clockProvider = { 50_000L })
+        recordingEngine.prepareSession(RecordingMode.DIRECT_CAPTURE, 1000, 2000, 1)
+        recordingEngine.startRecording(1000, 2000, 1)
+        val router = RecordingRouter(engine, directModeFeatureEnabled = true)
+
+        try {
+            val connected = engine.connect(port, token, DirectActivationChannel.WIRELESS_ADB)
+            assertTrue(connected is DirectConnectResult.Connected)
+
+            val doneLatch = CountDownLatch(2) // DOWN + UP
+            val startRes = engine.startCapture(
+                displayWidth = 1000,
+                displayHeight = 2000,
+                displayRotation = Surface.ROTATION_0,
+                onFrame = { frame ->
+                    router.forwardDirectFrame(recordingEngine, frame)
+                    doneLatch.countDown()
+                },
+                onDisconnected = {}
+            )
+            assertTrue("startCapture must succeed with binary evdev stream", startRes.isSuccess)
+
+            // Emit a single quick tap (only 144 bytes total — would have stalled forever in getevent pipe!)
+            val tapPacket = ByteArrayOutputStream().apply {
+                write(encode64(50, 0, ProtocolBParser.EV_ABS, ProtocolBParser.ABS_MT_TRACKING_ID, 42))
+                write(encode64(50, 0, ProtocolBParser.EV_ABS, ProtocolBParser.ABS_MT_POSITION_X, 500))
+                write(encode64(50, 0, ProtocolBParser.EV_ABS, ProtocolBParser.ABS_MT_POSITION_Y, 1000))
+                write(encode64(50, 0, ProtocolBParser.EV_SYN, ProtocolBParser.SYN_REPORT, 0))
+                write(encode64(50, 45_000, ProtocolBParser.EV_ABS, ProtocolBParser.ABS_MT_TRACKING_ID, -1))
+                write(encode64(50, 45_000, ProtocolBParser.EV_SYN, ProtocolBParser.SYN_REPORT, 0))
+            }.toByteArray()
+            pipeOut.write(tapPacket)
+            pipeOut.flush()
+
+            assertTrue("Single tap MUST arrive immediately without pipe buffering", doneLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(1, recordingEngine.state.value.strokeCount)
+            val stroke = recordingEngine.state.value.recordedStrokes.first()
+            assertEquals(500f, stroke.points.first().x, 1f)
+            assertEquals(1000f, stroke.points.first().y, 1f)
+            assertEquals(45L, stroke.durationMs)
+        } finally {
+            runCatching { pipeOut.close() }
+            engine.close()
+            server.stop()
+        }
     }
 
     // -------------------------------------------------------------------------

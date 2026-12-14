@@ -14,6 +14,7 @@ import com.example.direct.activation.ShizukuActivationManager
 import com.example.direct.activation.ShizukuBindGateway
 import com.example.direct.activation.ShizukuStatusSnapshot
 import com.example.direct.activation.UsbAdbActivationHelper
+import com.example.direct.activation.WirelessAdbActivationManager
 import com.example.direct.activation.WirelessAdbDiscoveryManager
 import com.example.direct.adb.AdbKeyStore
 import com.example.direct.adb.AdbLaunchResult
@@ -491,7 +492,7 @@ class WirelessPairingAndShizukuTest {
             assertTrue("Expected AdbLaunchResult.Launched, got $launchRes", launchRes is AdbLaunchResult.Launched)
             assertEquals(listOf(true), sawValidAuthSig)
             assertEquals(1, observedOpenCmd.size)
-            assertTrue(observedOpenCmd[0].startsWith("shell,v2,TERM=dumb:"))
+            assertTrue("Expected raw shell,v2 mode to disable PTY echo/SIGHUP, got: ${observedOpenCmd[0]}", observedOpenCmd[0].startsWith("shell,v2,TERM=dumb,raw:"))
             assertTrue(observedOpenCmd[0].contains("--stdin-auth --channel WIRELESS_ADB"))
             assertFalse("Token MUST NOT appear on command line", observedOpenCmd[0].contains(sessionToken))
             assertEquals(listOf(sessionToken), observedStdinToken)
@@ -499,6 +500,136 @@ class WirelessPairingAndShizukuTest {
             executor.shutdownNow()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun adbTlsClient_launchScript_reportsBoundPortAndDetectsEarlyCrashWithoutLeakingToken() {
+        val shBin = File("/bin/sh")
+        if (!shBin.canExecute()) return
+
+        val tempDir = Files.createTempDirectory("macrox_launch_diag_test").toFile()
+        val isolatedTmp = File(tempDir, "tmp").apply { mkdirs() }
+        val secretToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        try {
+            val script = AdbTlsClient.buildHelperLaunchScript(
+                appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                processTag = "macrox_direct_helper",
+                ipcPort = 47821,
+                channel = "WIRELESS_ADB",
+                fallbackApkPath = "/data/app/fallback/base.apk"
+            )
+
+            // Case 1: Helper binds ephemeral port 51234 -> script emits MACROX_HELPER_BOUND:51234 + LAUNCH_OK_MARKER
+            // and leaves zero temporary token/log files behind.
+            val boundTokenFile = File(tempDir, "received_token.txt")
+            val okBin = File(tempDir, "bin_ok").apply { mkdirs() }
+            File(okBin, "pm").apply {
+                writeText("#!/bin/sh\nexit 1\n") // Forces fallbackApkPath to be used
+                setExecutable(true)
+            }
+            File(okBin, "app_process").apply {
+                writeText(
+                    "#!/bin/sh\n" +
+                        "IFS= read -r tok\n" +
+                        "printf '%s|%s\\n' \"\$CLASSPATH\" \"\$tok\" > \"${boundTokenFile.absolutePath}\"\n" +
+                        "echo 'MACROX_HELPER_BOUND:51234'\n" +
+                        "sleep 0.3\n"
+                )
+                setExecutable(true)
+            }
+            val pbOk = ProcessBuilder(shBin.absolutePath, "-c", script).redirectErrorStream(true)
+            pbOk.environment()["PATH"] = "${okBin.absolutePath}:${System.getenv("PATH") ?: "/usr/bin:/bin"}"
+            pbOk.environment()["TMPDIR"] = isolatedTmp.absolutePath
+            val procOk = pbOk.start()
+            procOk.outputStream.use { it.write("$secretToken\r\n".toByteArray(Charsets.UTF_8)) }
+            assertTrue("Bound-port launch script timed out", procOk.waitFor(5, TimeUnit.SECONDS))
+            val okStdout = procOk.inputStream.bufferedReader().readText()
+            assertEquals("Expected exit 0 when helper binds, got stdout=$okStdout", 0, procOk.exitValue())
+            assertTrue("Expected LAUNCH_OK_MARKER, got: $okStdout", okStdout.contains(AdbTlsClient.LAUNCH_OK_MARKER))
+            assertEquals(51234, AdbTlsClient.parseBoundPort(okStdout))
+            assertFalse("Token must NEVER appear in launch stdout", okStdout.contains(secretToken))
+            assertEquals("/data/app/fallback/base.apk|$secretToken", boundTokenFile.readText().trim())
+            val leftoverFiles = isolatedTmp.listFiles()?.map { it.name }.orEmpty()
+            assertTrue("Expected zero leftover temp files in TMPDIR, found: $leftoverFiles", leftoverFiles.isEmpty())
+
+            // Case 2: Helper crashes immediately with stderr -> script returns exit 6 with MACROX_HELPER_FAILED:<err>
+            val failBin = File(tempDir, "bin_fail").apply { mkdirs() }
+            File(failBin, "pm").apply {
+                writeText("#!/bin/sh\necho 'package:/data/app/base.apk'\n")
+                setExecutable(true)
+            }
+            File(failBin, "app_process").apply {
+                writeText("#!/bin/sh\necho 'java.lang.ClassNotFoundException: DirectHelperMain' >&2\nexit 1\n")
+                setExecutable(true)
+            }
+            val pbFail = ProcessBuilder(shBin.absolutePath, "-c", script).redirectErrorStream(true)
+            pbFail.environment()["PATH"] = "${failBin.absolutePath}:${System.getenv("PATH") ?: "/usr/bin:/bin"}"
+            pbFail.environment()["TMPDIR"] = isolatedTmp.absolutePath
+            val procFail = pbFail.start()
+            procFail.outputStream.use { it.write("$secretToken\n".toByteArray(Charsets.UTF_8)) }
+            assertTrue("Crash-detection launch script timed out", procFail.waitFor(5, TimeUnit.SECONDS))
+            val failStdout = procFail.inputStream.bufferedReader().readText()
+            assertEquals("Expected exit 6 on immediate app_process crash, got stdout=$failStdout", 6, procFail.exitValue())
+            val parsedErr = AdbTlsClient.parseLaunchFailure(failStdout, secretToken)
+            assertNotNull("Expected MACROX_HELPER_FAILED error line, got: $failStdout", parsedErr)
+            assertTrue("Expected real crash detail, got: $parsedErr", parsedErr!!.contains("ClassNotFoundException"))
+
+            // Case 3: Helper exits non-zero with empty stderr (e.g. native crash/signal) -> still caught as exit=139!
+            val silentCrashBin = File(tempDir, "bin_silent").apply { mkdirs() }
+            File(silentCrashBin, "pm").apply {
+                writeText("#!/bin/sh\necho 'package:/data/app/base.apk'\n")
+                setExecutable(true)
+            }
+            File(silentCrashBin, "app_process").apply {
+                writeText("#!/bin/sh\nexit 139\n")
+                setExecutable(true)
+            }
+            val pbSilent = ProcessBuilder(shBin.absolutePath, "-c", script).redirectErrorStream(true)
+            pbSilent.environment()["PATH"] = "${silentCrashBin.absolutePath}:${System.getenv("PATH") ?: "/usr/bin:/bin"}"
+            pbSilent.environment()["TMPDIR"] = isolatedTmp.absolutePath
+            val procSilent = pbSilent.start()
+            procSilent.outputStream.use { it.write("$secretToken\n".toByteArray(Charsets.UTF_8)) }
+            assertTrue("Silent-crash launch script timed out", procSilent.waitFor(5, TimeUnit.SECONDS))
+            val silentStdout = procSilent.inputStream.bufferedReader().readText()
+            assertEquals("Expected exit 6 on silent non-zero crash, got stdout=$silentStdout", 6, procSilent.exitValue())
+            val silentErr = AdbTlsClient.parseLaunchFailure(silentStdout, secretToken)
+            assertNotNull("Expected MACROX_HELPER_FAILED on silent non-zero exit, got: $silentStdout", silentErr)
+            assertTrue("Expected exit=139 in failure detail, got: $silentErr", silentErr!!.contains("exit=139"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun adbTlsClient_parseHelpersAndTimeoutMessage_distinguishWirelessPortFromInternalIpcPort() {
+        val secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assertEquals(49123, AdbTlsClient.parseBoundPort("noise\nMACROX_HELPER_BOUND:49123\nMACROX_HELPER_LAUNCHED\n"))
+        assertNull(AdbTlsClient.parseBoundPort("MACROX_HELPER_BOUND:80\n"))
+        assertEquals(
+            "failed with [REDACTED]",
+            AdbTlsClient.parseLaunchFailure("MACROX_HELPER_FAILED:failed with $secret\n", secret)
+        )
+        assertEquals(
+            "diag [REDACTED]",
+            AdbTlsClient.parseLaunchDiagnostic("MACROX_HELPER_DIAG:diag $secret\nMACROX_HELPER_LAUNCHED\n", secret)
+        )
+
+        val msg = WirelessAdbActivationManager.formatHelperIpcTimeoutMessage(
+            connectHost = "192.168.1.25",
+            connectPort = 38911,
+            helperIpcPort = 47821,
+            rawEngineReason = "Direct Helper did not respond on 127.0.0.1:47821 (ConnectException: Connection refused).",
+            launchDiagnostic = "no_bound_marker(alive=0,det=setsid nohup )"
+        )
+        assertTrue("Expected actual Wireless Debugging endpoint in message: $msg", msg.contains("192.168.1.25:38911"))
+        assertTrue("Expected internal loopback IPC endpoint in message: $msg", msg.contains("127.0.0.1:47821"))
+        assertTrue("Expected helper launch diagnostic in message: $msg", msg.contains("no_bound_marker"))
+        assertTrue("Expected socket error detail in message: $msg", msg.contains("ConnectException"))
+        assertTrue(
+            "Expected explicit clarification that 47821 is MacroX's internal port: $msg",
+            msg.contains("internal helper IPC port (not Android's Wireless Debugging port)")
+        )
     }
 
     // -------------------------------------------------------------------------

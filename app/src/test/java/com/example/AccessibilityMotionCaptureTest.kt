@@ -551,4 +551,39 @@ class AccessibilityMotionCaptureTest {
         assertFalse(engine.isEchoSuspended)
         assertEquals(RecordingStatus.RECORDING, engine.state.value.status)
     }
+
+    @Test
+    fun `hover and scroll actions are ignored and zero-event diagnostic explains Touch Exploration or 0-event delivery`() {
+        val adapter = FakeMotionServiceAdapter(
+            apiLevel = 34,
+            isServiceConnected = true,
+            isTouchExplorationActive = true
+        )
+        val controller = AccessibilityMotionCaptureController(adapter)
+        controller.setTouchscreenCaptureEnabled(true)
+
+        val hoverDecision = controller.routeMotionEvent(
+            source = InputDevice.SOURCE_TOUCHSCREEN,
+            actionMasked = MotionEvent.ACTION_HOVER_MOVE,
+            actionIndex = 0,
+            pointerCount = 1,
+            actionPointerId = 0,
+            primaryPointerId = 0,
+            rawX = 500f,
+            rawY = 800f,
+            isRecordingActive = true,
+            isInToolbarBounds = { _, _ -> false }
+        )
+        assertTrue("Hover events must be ignored rather than forwarded", hoverDecision is MotionEventRouteDecision.Ignored)
+        assertTrue(
+            "Touch Exploration diagnostic should mention TalkBack / Touch Exploration",
+            controller.getDiagnostics().formatZeroEventHint().contains("Touch Exploration", ignoreCase = true)
+        )
+
+        adapter.isTouchExplorationActive = false
+        assertTrue(
+            "Filtered-only diagnostic should report received count",
+            controller.getDiagnostics().formatZeroEventHint().contains("received 1 event", ignoreCase = true)
+        )
+    }
 }

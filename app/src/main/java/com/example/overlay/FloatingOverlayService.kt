@@ -18,6 +18,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.DisplayMetrics
@@ -42,6 +43,7 @@ import com.example.GameMacroApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.accessibility.AccessibilityServiceBridge
+import com.example.accessibility.MotionCaptureToggleResult
 import com.example.direct.ActivePlaybackBackend
 import com.example.direct.ActiveRecordingPipeline
 import com.example.direct.DirectConnectionState
@@ -604,17 +606,27 @@ class FloatingOverlayService : Service() {
                     if (isDirectPassiveRecording && dockState == DockState.DOCK_RECORDING) {
                         isDirectPassiveRecording = false
                         stopDirectPassiveCaptureAsync()
+                        val useOverlayFallback = currentSettings.autoFallbackOnDisconnect
+                        val fallbackMode = if (useOverlayFallback) RecordingMode.OVERLAY_CAPTURE else null
+                        if (useOverlayFallback) {
+                            recMode = RecordingMode.OVERLAY_CAPTURE
+                        }
                         val preservedCount = container.recordingRouter.handleDirectDisconnectDuringRecording(
                             recordingEngine = container.recordingEngine,
-                            fallbackMode = recMode,
-                            hooks = recordingFallbackHooks
+                            fallbackMode = fallbackMode,
+                            hooks = if (useOverlayFallback) recordingFallbackHooks else null
                         )
                         lastCaptureLayerMode = null
                         lastCaptureLayerActive = false
                         updateRecordingCaptureLayer()
+                        val disconnectMsg = if (useOverlayFallback) {
+                            "Direct Mode disconnected — paused ($preservedCount gestures preserved). Switched to Overlay Pad fallback — tap ● to continue."
+                        } else {
+                            "Direct Mode disconnected — paused ($preservedCount gestures preserved). Save now or reactivate Direct Helper."
+                        }
                         Toast.makeText(
                             this@FloatingOverlayService,
-                            "Direct Mode disconnected — paused ($preservedCount gestures preserved). Tap ● to continue in standard mode.",
+                            disconnectMsg,
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -1686,16 +1698,22 @@ class FloatingOverlayService : Service() {
             apiLevel = Build.VERSION.SDK_INT,
             accessibilityConnected = AccessibilityServiceBridge.isConnected.value
         )
-        isDirectPassiveRecording = routeDecision.pipeline == ActiveRecordingPipeline.DIRECT_PASSIVE
+        if (routeDecision.pipeline == ActiveRecordingPipeline.DIRECT_UNAVAILABLE) {
+            isDirectPassiveRecording = false
+            Toast.makeText(this, routeDecision.reason, Toast.LENGTH_LONG).show()
+            if (dockRootContainer != null && dockState == DockState.DOCK_RECORDING) {
+                transitionDockState(DockState.DOCK_IDLE)
+                startAsForeground(isRecording = false)
+            }
+            return
+        }
 
-        val effectiveMode = if (
-            requestedMode == RecordingMode.ACCESSIBILITY_MOTION &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-            AccessibilityServiceBridge.isConnected.value
-        ) {
-            RecordingMode.ACCESSIBILITY_MOTION
-        } else {
-            RecordingMode.OVERLAY_CAPTURE
+        isDirectPassiveRecording = routeDecision.pipeline == ActiveRecordingPipeline.DIRECT_PASSIVE
+        val effectiveMode = when (routeDecision.pipeline) {
+            ActiveRecordingPipeline.DIRECT_PASSIVE -> RecordingMode.DIRECT_CAPTURE
+            ActiveRecordingPipeline.ACCESSIBILITY_MOTION -> RecordingMode.ACCESSIBILITY_MOTION
+            ActiveRecordingPipeline.OVERLAY_TOUCH_PAD,
+            ActiveRecordingPipeline.DIRECT_UNAVAILABLE -> RecordingMode.OVERLAY_CAPTURE
         }
         recMode = effectiveMode
 
@@ -1735,17 +1753,17 @@ class FloatingOverlayService : Service() {
         }
 
         val recHint = when {
-            isDirectPassiveRecording ->
-                "Direct Passive Capture ready — tap ● and play normally without touch interception."
+            effectiveMode == RecordingMode.DIRECT_CAPTURE ->
+                "Direct Mode ready — tap ● and play normally (zero touch interception)."
             effectiveMode == RecordingMode.ACCESSIBILITY_MOTION &&
                 AccessibilityServiceBridge.isTouchExplorationActive() ->
-                "Touch Exploration (e.g. TalkBack) is ON — disable it or use Overlay Touch Pad to capture touches."
+                "Touch Exploration (e.g. TalkBack) is ON — disable it or switch to Overlay Pad / Direct Mode."
             effectiveMode == RecordingMode.ACCESSIBILITY_MOTION ->
-                "Android 14+ Motion Capture ready — tap ● to capture (touches are intercepted while active; tap CAP34 to pause)."
+                "Accessibility Motion Capture ready — tap ● to record (tap A11Y on dock to pause)."
             currentSettings.liveTouchEchoEnabled && AccessibilityServiceBridge.isConnected.value ->
-                "Tap ● to record with Live Echo (~50ms echo into game), then ✓ to quick-save."
+                "Overlay Touch Pad ready — tap ● to record with Live Echo (~50ms), then ✓ to save."
             else ->
-                "Tap ● to record gestures (tap GAME to interact freely), then ✓ to quick-save."
+                "Overlay Touch Pad ready — tap ● to record gestures (tap GAME to interact freely)."
         }
         Toast.makeText(this, recHint, Toast.LENGTH_SHORT).show()
     }
@@ -1792,6 +1810,19 @@ class FloatingOverlayService : Service() {
             liveEchoSessionJob = null
             container.recordingEngine.pauseRecording()
         } else {
+            if (recMode == RecordingMode.DIRECT_CAPTURE && !isDirectPassiveRecording) {
+                val directStatus = container.directCoordinator.engineStatus.value
+                if (directStatus.isActive && directStatus.capabilities.canCaptureRawTouch) {
+                    isDirectPassiveRecording = true
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Direct Helper is disconnected — reactivate Direct Mode or switch capture mode on the Record tab.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
+            }
             val (w, h) = getScreenDimensions()
             container.recordingEngine.startRecording(w, h, resources.configuration.orientation)
         }
@@ -1801,6 +1832,7 @@ class FloatingOverlayService : Service() {
     private fun onRecQuickSaveClicked() {
         if (isSavingRecording) return
         isSavingRecording = true
+        val wasDirectPassive = isDirectPassiveRecording
         lastCaptureLayerMode = null
         lastCaptureLayerActive = null
         liveEchoSessionJob?.cancel()
@@ -1840,16 +1872,33 @@ class FloatingOverlayService : Service() {
                 }
 
                 QuickSaveResult.EmptyRecording -> {
-                    // Never close or discard when empty; stay paused in recording UI
+                    // Never close or discard when empty; stay paused in recording UI and preserve Direct Passive state
+                    isDirectPassiveRecording = wasDirectPassive
+                    val emptyMsg = when {
+                        wasDirectPassive || recMode == RecordingMode.DIRECT_CAPTURE -> {
+                            val diag = container.directCoordinator.engineStatus.value.capabilities.captureDiagnostic
+                            if (!diag.isNullOrBlank()) {
+                                "No Direct gestures captured yet ($diag)."
+                            } else {
+                                "No Direct gestures captured yet — tap ● and tap/swipe on screen first."
+                            }
+                        }
+                        recMode == RecordingMode.ACCESSIBILITY_MOTION -> {
+                            AccessibilityServiceBridge.getMotionCaptureDiagnostics()?.formatZeroEventHint()
+                                ?: "No Accessibility gestures captured yet — tap ● and perform taps/swipes first."
+                        }
+                        else -> "No gestures captured yet — tap ● and perform taps/swipes first."
+                    }
                     Toast.makeText(
                         this@FloatingOverlayService,
-                        "No gestures captured yet — tap ● and perform taps/swipes first.",
-                        Toast.LENGTH_SHORT
+                        emptyMsg,
+                        Toast.LENGTH_LONG
                     ).show()
                 }
 
                 is QuickSaveResult.Failed -> {
-                    // Keep recording UI open and preserve all captured strokes for retry
+                    // Keep recording UI open and preserve all captured strokes and Direct Passive state for retry
+                    isDirectPassiveRecording = wasDirectPassive
                     Toast.makeText(
                         this@FloatingOverlayService,
                         "Save failed: ${result.reason}",
@@ -1887,12 +1936,12 @@ class FloatingOverlayService : Service() {
 
         val liveEchoActive = currentSettings.liveTouchEchoEnabled && AccessibilityServiceBridge.isConnected.value
         recPassthroughBtn?.apply {
-            if (isDirectPassiveRecording) {
+            if (isDirectPassiveRecording || recMode == RecordingMode.DIRECT_CAPTURE) {
                 text = if (status == RecordingStatus.RECORDING) "DIRECT" else "PAUSED"
                 setTextColor(if (status == RecordingStatus.RECORDING) COLOR_STATUS_SUCCESS else COLOR_STATUS_WARNING)
             } else if (recMode == RecordingMode.ACCESSIBILITY_MOTION) {
-                // Android 14+ Motion Capture is strictly independent from Live Touch Echo
-                text = if (status == RecordingStatus.RECORDING) "CAP34" else "GAME"
+                // Android 14+ Motion Capture is strictly independent from Direct Mode and Live Touch Echo
+                text = if (status == RecordingStatus.RECORDING) "A11Y" else "GAME"
                 setTextColor(if (status == RecordingStatus.RECORDING) COLOR_STATUS_SUCCESS else COLOR_BRIGHT_PURPLE)
             } else {
                 text = when {
@@ -1937,6 +1986,7 @@ class FloatingOverlayService : Service() {
                 )
                 directFrameChannel = frameChannel
                 directFrameConsumerJob = serviceScope.launch(Dispatchers.Main.immediate) {
+                    var hardwareClockOffsetMs: Long? = null
                     for (rawFrame in frameChannel) {
                         if (!isDirectPassiveRecording) continue
                         val dockBounds = getUnifiedDockScreenRect()?.let { r ->
@@ -1944,7 +1994,17 @@ class FloatingOverlayService : Service() {
                         }
                         val sanitized = directDockTouchFilter.filter(rawFrame, dockBounds)
                         if (sanitized != null) {
-                            container.recordingRouter.forwardDirectFrame(container.recordingEngine, sanitized)
+                            // Anchor evdev kernel monotonic timestamps onto SystemClock.uptimeMillis()
+                            // so exact inter-event hardware deltas are preserved while matching
+                            // RecordingEngine's elapsed timer & pause/finalize clock domain.
+                            val offset = hardwareClockOffsetMs
+                                ?: (SystemClock.uptimeMillis() - sanitized.eventTimeMs).also {
+                                    hardwareClockOffsetMs = it
+                                }
+                            val alignedFrame = sanitized.copy(
+                                eventTimeMs = (sanitized.eventTimeMs + offset).coerceAtLeast(0L)
+                            )
+                            container.recordingRouter.forwardDirectFrame(container.recordingEngine, alignedFrame)
                         }
                     }
                 }
@@ -1966,17 +2026,26 @@ class FloatingOverlayService : Service() {
                                 if (isDirectPassiveRecording && dockState == DockState.DOCK_RECORDING) {
                                     isDirectPassiveRecording = false
                                     stopDirectPassiveCaptureAsync()
+                                    val useOverlayFallback = currentSettings.autoFallbackOnDisconnect
+                                    if (useOverlayFallback) {
+                                        recMode = RecordingMode.OVERLAY_CAPTURE
+                                    }
                                     val preserved = container.recordingRouter.handleDirectDisconnectDuringRecording(
                                         recordingEngine = container.recordingEngine,
-                                        fallbackMode = recMode,
-                                        hooks = recordingFallbackHooks
+                                        fallbackMode = if (useOverlayFallback) RecordingMode.OVERLAY_CAPTURE else null,
+                                        hooks = if (useOverlayFallback) recordingFallbackHooks else null
                                     )
                                     lastCaptureLayerMode = null
                                     lastCaptureLayerActive = false
                                     updateRecordingCaptureLayer()
+                                    val msg = if (useOverlayFallback) {
+                                        "Direct capture stopped ($reason) — paused ($preserved gestures preserved). Switched to Overlay Pad fallback."
+                                    } else {
+                                        "Direct capture stopped ($reason) — paused ($preserved gestures preserved)."
+                                    }
                                     Toast.makeText(
                                         this@FloatingOverlayService,
-                                        "Direct capture stopped ($reason) — paused with $preserved gestures preserved.",
+                                        msg,
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -1984,24 +2053,35 @@ class FloatingOverlayService : Service() {
                         }
                     )
                     if (startResult.isFailure) {
+                        val failureReason = startResult.exceptionOrNull()?.message
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "Direct passive capture unavailable on this device"
+                        Log.w(TAG, "Direct passive startCapture failed: $failureReason")
+                        // Never cancel our own directCaptureControlJob before completing cleanup!
                         isDirectPassiveRecording = false
-                        stopDirectPassiveCaptureAsync()
-                        withContext(Dispatchers.Main) {
-                            // C2 FIX: Restore Android 10-13 Live Echo OR Android 14+ Toolbar Intercept
-                            container.recordingRouter.handleDirectDisconnectDuringRecording(
-                                recordingEngine = container.recordingEngine,
-                                fallbackMode = recMode,
-                                hooks = recordingFallbackHooks
-                            )
-                            lastCaptureLayerMode = null
-                            lastCaptureLayerActive = false
-                            Toast.makeText(
-                                this@FloatingOverlayService,
-                                "Direct passive capture unavailable on this device — fell back to standard recording.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                            updateRecordingCaptureLayer()
+                        cleanupDirectCaptureStreams(cancelControlJob = false, notifyHelper = false)
+                        val useOverlayFallback = currentSettings.autoFallbackOnDisconnect
+                        if (useOverlayFallback) {
+                            recMode = RecordingMode.OVERLAY_CAPTURE
                         }
+                        container.recordingRouter.handleDirectDisconnectDuringRecording(
+                            recordingEngine = container.recordingEngine,
+                            fallbackMode = if (useOverlayFallback) RecordingMode.OVERLAY_CAPTURE else null,
+                            hooks = if (useOverlayFallback) recordingFallbackHooks else null
+                        )
+                        lastCaptureLayerMode = null
+                        lastCaptureLayerActive = false
+                        val failMsg = if (useOverlayFallback) {
+                            "$failureReason — switched to Overlay Pad fallback (tap ● to record)."
+                        } else {
+                            "$failureReason — switch capture mode on the Record tab."
+                        }
+                        Toast.makeText(
+                            this@FloatingOverlayService,
+                            failMsg,
+                            Toast.LENGTH_LONG
+                        ).show()
+                        updateRecordingCaptureLayer()
                     }
                 }
             } else if (!shouldCapture && isDirectCaptureStreaming) {
@@ -2033,17 +2113,29 @@ class FloatingOverlayService : Service() {
             touchPadView?.let { safeRemoveView(it) }
             touchPadView = null
             touchPadParams = null
-            val active = AccessibilityServiceBridge.setTouchscreenMotionCapture(shouldCapture)
-            if (shouldCapture && !active) {
-                lastCaptureLayerActive = false
-                container.recordingEngine.pauseRecording()
-                Toast.makeText(
-                    this,
-                    "Accessibility Service disconnected — re-enable it or switch to Overlay Touch Pad.",
-                    Toast.LENGTH_SHORT
-                ).show()
+            when (val toggleResult = AccessibilityServiceBridge.setTouchscreenMotionCaptureDetailed(shouldCapture)) {
+                is MotionCaptureToggleResult.Rejected -> {
+                    if (shouldCapture) {
+                        lastCaptureLayerActive = false
+                        container.recordingEngine.pauseRecording()
+                        Toast.makeText(
+                            this,
+                            toggleResult.reason,
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                is MotionCaptureToggleResult.Applied -> {
+                    if (shouldCapture && toggleResult.touchExplorationWarning) {
+                        Toast.makeText(
+                            this,
+                            "Touch Exploration (TalkBack) is ON — disable it or use Overlay Pad / Direct Mode.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
-        } else {
+        } else if (recMode == RecordingMode.OVERLAY_CAPTURE) {
             AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
             if (shouldCapture) {
                 attachTouchCapturePadIfNeeded()
@@ -2159,16 +2251,25 @@ class FloatingOverlayService : Service() {
     }
 
     private fun stopDirectPassiveCaptureAsync() {
+        cleanupDirectCaptureStreams(cancelControlJob = true, notifyHelper = true)
+    }
+
+    private fun cleanupDirectCaptureStreams(cancelControlJob: Boolean, notifyHelper: Boolean) {
         directFrameConsumerJob?.cancel()
         directFrameConsumerJob = null
         directFrameChannel?.close()
         directFrameChannel = null
         directDockTouchFilter.reset()
-        if (!isDirectCaptureStreaming) return
+        val wasStreaming = isDirectCaptureStreaming
         isDirectCaptureStreaming = false
-        directCaptureControlJob?.cancel()
-        directCaptureControlJob = serviceScope.launch(Dispatchers.IO) {
-            runCatching { container.directCoordinator.directEngine.stopCapture() }
+        if (cancelControlJob) {
+            directCaptureControlJob?.cancel()
+            directCaptureControlJob = null
+        }
+        if (wasStreaming && notifyHelper) {
+            directCaptureControlJob = serviceScope.launch(Dispatchers.IO) {
+                runCatching { container.directCoordinator.directEngine.stopCapture() }
+            }
         }
     }
 
@@ -2355,6 +2456,9 @@ class FloatingOverlayService : Service() {
 
     private fun getUnifiedDockScreenRect(): Rect? {
         val dock = dockRootContainer ?: return null
+        if (!dock.isAttachedToWindow || dock.visibility != View.VISIBLE || dock.width <= 0 || dock.height <= 0) {
+            return null
+        }
         val loc = IntArray(2)
         dock.getLocationOnScreen(loc)
         return Rect(loc[0], loc[1], loc[0] + dock.width, loc[1] + dock.height)
@@ -2365,7 +2469,10 @@ class FloatingOverlayService : Service() {
             recToggleBtn to { onRecToggleClicked() },
             recSaveBtn to { onRecQuickSaveClicked() },
             recCloseBtn to { onRecCancelClicked() },
-            recPassthroughBtn to { container.recordingEngine.pauseRecording() }
+            recPassthroughBtn to {
+                container.recordingEngine.pauseRecording()
+                updateRecordingCaptureLayer()
+            }
         )
         val rect = Rect()
         val loc = IntArray(2)
@@ -2381,6 +2488,7 @@ class FloatingOverlayService : Service() {
         }
         // Fallback: tapping anywhere on the dock during API 34 capture safely pauses recording
         container.recordingEngine.pauseRecording()
+        updateRecordingCaptureLayer()
     }
 
     // -------------------------------------------------------------------------

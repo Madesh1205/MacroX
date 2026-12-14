@@ -37,6 +37,7 @@ enum class RepeatMode {
 }
 
 enum class RecordingMode {
+    DIRECT_CAPTURE,
     OVERLAY_CAPTURE,
     ACCESSIBILITY_MOTION
 }

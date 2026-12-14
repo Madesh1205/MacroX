@@ -114,12 +114,20 @@ class ShizukuDirectUserService() : Binder() {
             val injector = DirectTouchInjector(sink = sink)
             val touchSource = GetEventTouchStreamSource(initialProbe = probeResult)
 
+            val lastReprobeMs = java.util.concurrent.atomic.AtomicLong(0L)
             val buildServer = { targetPort: Int ->
                 DirectHelperServer(
                     port = targetPort,
                     sessionToken = token,
                     capabilitiesProvider = {
-                        val cal = touchSource.calibration
+                        var cal = touchSource.calibration
+                        if (cal == null || !cal.isValid) {
+                            val nowMs = System.currentTimeMillis()
+                            val prevMs = lastReprobeMs.get()
+                            if (nowMs - prevMs >= 10_000L && lastReprobeMs.compareAndSet(prevMs, nowMs)) {
+                                cal = touchSource.reprobeCalibration()
+                            }
+                        }
                         DirectCapabilities(
                             canCaptureRawTouch = cal != null && cal.isValid,
                             canInjectDirectTouch = injector.isAvailable && (uid == 2000 || uid == 0),

@@ -10,6 +10,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -68,6 +69,7 @@ internal class BinderRegistrationCoordinator(
  */
 object DirectHelperMain {
     const val ENTRYPOINT_READY_MARKER = "MACROX_DIRECT_HELPER_READY"
+    const val HELPER_BOUND_PREFIX = "MACROX_HELPER_BOUND:"
     private const val PROVIDER_AUTHORITY = "com.aistudio.gamemacro.kqvnpx.direct.provider"
 
     /**
@@ -134,6 +136,10 @@ object DirectHelperMain {
         val token = resolveSessionToken(readTokenFromStdin) {
             BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8)).readLine()
         }
+        if (readTokenFromStdin) {
+            // Release stdin FD immediately so any unlinked temp-file inode is reclaimed by the kernel.
+            runCatching { System.`in`.close() }
+        }
         if (token == null) {
             System.err.println("MACROX_HELPER_ERROR: --stdin-auth requires a valid 64-char hex 256-bit token on stdin.")
             System.err.flush()
@@ -141,13 +147,43 @@ object DirectHelperMain {
             return
         }
 
+        try {
+            runMainDaemon(
+                port = port,
+                token = token,
+                channelName = channelName
+            )
+        } catch (t: Throwable) {
+            System.err.println("MACROX_HELPER_ERROR: Unhandled startup error: ${t.javaClass.simpleName}: ${t.message}")
+            System.err.flush()
+            System.exit(4)
+        }
+    }
+
+    private fun runMainDaemon(
+        port: Int,
+        token: String,
+        channelName: String
+    ) {
         val uid = runCatching { Process.myUid() }.getOrDefault(-1)
         val pid = runCatching { Process.myPid() }.getOrDefault(-1)
         val bootId = readKernelBootId()
-        val probeResult = GetEventTouchStreamSource.probeTouchscreenDevice()
         val sink = AndroidInputManagerSink()
         val injector = DirectTouchInjector(sink = sink)
-        val touchSource = GetEventTouchStreamSource(initialProbe = probeResult)
+        val touchSource = GetEventTouchStreamSource(
+            initialProbe = TouchProbeResult(null, "Probing touchscreen device...")
+        )
+        val initialProbeDone = CountDownLatch(1)
+        Thread({
+            try {
+                touchSource.reprobeCalibration()
+            } finally {
+                initialProbeDone.countDown()
+            }
+        }, "macrox-initial-touch-probe").apply {
+            isDaemon = true
+            start()
+        }
 
         val boundPortRef = AtomicInteger(port)
         val registrationCoordinator = BinderRegistrationCoordinator(
@@ -163,28 +199,41 @@ object DirectHelperMain {
             }
         )
 
+        val lastReprobeMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val buildCapabilities: () -> DirectCapabilities = {
+            if (initialProbeDone.count > 0L) {
+                runCatching { initialProbeDone.await(2_600L, TimeUnit.MILLISECONDS) }
+            }
+            var cal = touchSource.calibration
+            if ((cal == null || !cal.isValid) && initialProbeDone.count == 0L) {
+                val nowMs = System.currentTimeMillis()
+                val prevMs = lastReprobeMs.get()
+                if (nowMs - prevMs >= 10_000L && lastReprobeMs.compareAndSet(prevMs, nowMs)) {
+                    cal = touchSource.reprobeCalibration()
+                }
+            }
+            DirectCapabilities(
+                canCaptureRawTouch = cal != null && cal.isValid,
+                canInjectDirectTouch = injector.isAvailable && (uid == 2000 || uid == 0),
+                touchDevicePath = cal?.devicePath,
+                axisMinX = cal?.minX ?: 0,
+                axisMaxX = cal?.maxX ?: 0,
+                axisMinY = cal?.minY ?: 0,
+                axisMaxY = cal?.maxY ?: 0,
+                helperUid = uid,
+                helperPid = pid,
+                bootId = bootId,
+                protocolVersion = DirectIpcProtocol.PROTOCOL_VERSION,
+                captureDiagnostic = touchSource.lastDiagnostic,
+                injectDiagnostic = injector.diagnosticNote
+            )
+        }
+
         val exitLatch = CountDownLatch(1)
         var server = DirectHelperServer(
             port = port,
             sessionToken = token,
-            capabilitiesProvider = {
-                val cal = touchSource.calibration
-                DirectCapabilities(
-                    canCaptureRawTouch = cal != null && cal.isValid,
-                    canInjectDirectTouch = injector.isAvailable && (uid == 2000 || uid == 0),
-                    touchDevicePath = cal?.devicePath,
-                    axisMinX = cal?.minX ?: 0,
-                    axisMaxX = cal?.maxX ?: 0,
-                    axisMinY = cal?.minY ?: 0,
-                    axisMaxY = cal?.maxY ?: 0,
-                    helperUid = uid,
-                    helperPid = pid,
-                    bootId = bootId,
-                    protocolVersion = DirectIpcProtocol.PROTOCOL_VERSION,
-                    captureDiagnostic = touchSource.lastDiagnostic,
-                    injectDiagnostic = injector.diagnosticNote
-                )
-            },
+            capabilitiesProvider = buildCapabilities,
             touchInjector = injector,
             rawTouchSource = touchSource,
             macroxRegisteredProvider = { registrationCoordinator.isRegistered },
@@ -198,54 +247,56 @@ object DirectHelperMain {
             }, "macrox-direct-shutdown")
         )
 
-        val actualPort = try {
-            server.start()
-        } catch (primaryErr: Throwable) {
-            if (port == 0) {
-                System.err.println("MACROX_HELPER_ERROR: Failed to bind loopback IPC port 0: ${primaryErr.message}")
-                System.err.flush()
-                System.exit(3)
-                return
+        val actualPort = run {
+            var boundPort: Int? = null
+            var primaryErr: Throwable? = null
+            val maxBindAttempts = if (port == 0) 1 else 4
+            for (attempt in 1..maxBindAttempts) {
+                try {
+                    boundPort = server.start()
+                    break
+                } catch (err: Throwable) {
+                    primaryErr = err
+                    if (attempt < maxBindAttempts) {
+                        // A previously pkill'd DirectHelperMain may still be releasing its loopback socket.
+                        runCatching { Thread.sleep(150L) }
+                    }
+                }
             }
-            val fallbackServer = DirectHelperServer(
-                port = 0,
-                sessionToken = token,
-                capabilitiesProvider = {
-                    val cal = touchSource.calibration
-                    DirectCapabilities(
-                        canCaptureRawTouch = cal != null && cal.isValid,
-                        canInjectDirectTouch = injector.isAvailable && (uid == 2000 || uid == 0),
-                        touchDevicePath = cal?.devicePath,
-                        axisMinX = cal?.minX ?: 0,
-                        axisMaxX = cal?.maxX ?: 0,
-                        axisMinY = cal?.minY ?: 0,
-                        axisMaxY = cal?.maxY ?: 0,
-                        helperUid = uid,
-                        helperPid = pid,
-                        bootId = bootId,
-                        protocolVersion = DirectIpcProtocol.PROTOCOL_VERSION,
-                        captureDiagnostic = touchSource.lastDiagnostic,
-                        injectDiagnostic = injector.diagnosticNote
-                    )
-                },
-                touchInjector = injector,
-                rawTouchSource = touchSource,
-                macroxRegisteredProvider = { registrationCoordinator.isRegistered },
-                onShutdownRequested = { exitLatch.countDown() }
-            )
-            try {
-                val fallbackPort = fallbackServer.start()
-                server = fallbackServer
-                fallbackPort
-            } catch (fallbackErr: Throwable) {
-                System.err.println("MACROX_HELPER_ERROR: Failed to bind loopback IPC port $port or ephemeral port: ${fallbackErr.message}")
-                System.err.flush()
-                System.exit(3)
-                return
+            if (boundPort != null) {
+                boundPort
+            } else {
+                if (port == 0) {
+                    System.err.println("MACROX_HELPER_ERROR: Failed to bind loopback IPC port 0: ${primaryErr?.message}")
+                    System.err.flush()
+                    System.exit(3)
+                    return
+                }
+                val fallbackServer = DirectHelperServer(
+                    port = 0,
+                    sessionToken = token,
+                    capabilitiesProvider = buildCapabilities,
+                    touchInjector = injector,
+                    rawTouchSource = touchSource,
+                    macroxRegisteredProvider = { registrationCoordinator.isRegistered },
+                    onShutdownRequested = { exitLatch.countDown() }
+                )
+                try {
+                    val fallbackPort = fallbackServer.start()
+                    server = fallbackServer
+                    fallbackPort
+                } catch (fallbackErr: Throwable) {
+                    System.err.println("MACROX_HELPER_ERROR: Failed to bind loopback IPC port $port or ephemeral port: ${fallbackErr.message}")
+                    System.err.flush()
+                    System.exit(3)
+                    return
+                }
             }
         }
 
         boundPortRef.set(actualPort)
+        println("$HELPER_BOUND_PREFIX$actualPort")
+        System.out.flush()
         val registered = registrationCoordinator.registerWithRetry()
         if (!registered) {
             // Keep retrying gently in background in case MacroX is opened shortly after PC activation

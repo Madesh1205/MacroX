@@ -7,6 +7,7 @@ import com.example.recording.RecordingStatus
 
 enum class ActiveRecordingPipeline {
     DIRECT_PASSIVE,
+    DIRECT_UNAVAILABLE,
     OVERLAY_TOUCH_PAD,
     ACCESSIBILITY_MOTION
 }
@@ -54,6 +55,13 @@ class DirectDockTouchFilter {
         if (frame.pointers.isEmpty()) return null
         val safeIdx = frame.actionIndex.coerceIn(0, frame.pointers.lastIndex)
         val actionPointer = frame.pointers[safeIdx]
+
+        // Hardware all-touch-released sentinel (used by DirectHoldReleaseTracker for pre-existing touches)
+        // must clear any suppressed dock pointers and never leak pointerId=-1 into RecordingEngine.
+        if (actionPointer.pointerId < 0) {
+            suppressedPointerIds.clear()
+            return null
+        }
 
         return when (frame.actionMasked) {
             MotionEvent.ACTION_DOWN,
@@ -118,10 +126,10 @@ interface RecordingFallbackHooks {
 }
 
 /**
- * Modular recording router separating:
- * 1. Direct passive capture (when Direct Mode is enabled, active, preferred, and touch device readable)
- * 2. Android 10–13 Overlay Touch Pad + Live Touch Echo (independent fallback)
- * 3. Android 14+ Accessibility Motion Capture (independent fallback)
+ * Modular recording router enforcing strict isolation between the three explicit recording modes:
+ * 1. [RecordingMode.DIRECT_CAPTURE] -> Direct passive hardware capture (or explicit DIRECT_UNAVAILABLE diagnostic)
+ * 2. [RecordingMode.OVERLAY_CAPTURE] -> Overlay Touch Pad + Live Touch Echo (never hijacked by Direct Mode)
+ * 3. [RecordingMode.ACCESSIBILITY_MOTION] -> Android 14+ Accessibility Motion Capture (never hijacked by Direct Mode)
  *
  * Guarantees that if Direct Mode disconnects mid-recording, all already captured gestures in
  * [RecordingEngine] are preserved intact and the appropriate fallback hooks (Live Touch Echo on
@@ -133,43 +141,60 @@ class RecordingRouter(
 ) {
     fun resolvePipeline(
         preferredMode: RecordingMode,
-        preferDirectMode: Boolean,
+        preferDirectMode: Boolean = true,
         apiLevel: Int,
         accessibilityConnected: Boolean
     ): RecordingRouteDecision {
         val status = directEngine.status.value
-        if (
-            directModeFeatureEnabled &&
-            preferDirectMode &&
-            status.isActive &&
-            status.capabilities.canCaptureRawTouch
-        ) {
-            return RecordingRouteDecision(
-                pipeline = ActiveRecordingPipeline.DIRECT_PASSIVE,
-                reason = "Direct Helper active (${status.channel.label}) with passive touchscreen access."
+        return when (preferredMode) {
+            RecordingMode.DIRECT_CAPTURE -> {
+                when {
+                    !directModeFeatureEnabled -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.DIRECT_UNAVAILABLE,
+                        reason = "Direct Mode is disabled in this build."
+                    )
+                    status.isActive && status.capabilities.canCaptureRawTouch -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.DIRECT_PASSIVE,
+                        reason = "Direct Helper active (${status.channel.label}) with passive touchscreen access."
+                    )
+                    status.isActive && !status.capabilities.canCaptureRawTouch -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.DIRECT_UNAVAILABLE,
+                        reason = status.capabilities.captureDiagnostic
+                            ?: "Direct Helper is active, but raw touchscreen access is unavailable on this device."
+                    )
+                    status.state == DirectConnectionState.FALLBACK_DISCONNECTED -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.DIRECT_UNAVAILABLE,
+                        reason = "Direct Helper disconnected — reactivate in Direct Mode Activation Center or switch to Overlay Pad / Accessibility."
+                    )
+                    else -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.DIRECT_UNAVAILABLE,
+                        reason = "Direct Mode is not active. Activate Direct Helper via Shizuku, Wireless ADB, or USB ADB first."
+                    )
+                }
+            }
+
+            RecordingMode.ACCESSIBILITY_MOTION -> {
+                when {
+                    apiLevel >= API_LEVEL_ANDROID_14 && accessibilityConnected -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.ACCESSIBILITY_MOTION,
+                        reason = "Using Android 14+ Accessibility Motion Capture."
+                    )
+                    apiLevel < API_LEVEL_ANDROID_14 -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.OVERLAY_TOUCH_PAD,
+                        reason = "Android 14 (API 34+) is required for Accessibility Motion Capture; using Overlay Touch Pad."
+                    )
+                    else -> RecordingRouteDecision(
+                        pipeline = ActiveRecordingPipeline.OVERLAY_TOUCH_PAD,
+                        reason = "Accessibility Service is disconnected; enable it or use Overlay Touch Pad."
+                    )
+                }
+            }
+
+            RecordingMode.OVERLAY_CAPTURE -> RecordingRouteDecision(
+                pipeline = ActiveRecordingPipeline.OVERLAY_TOUCH_PAD,
+                reason = "Using Overlay Touch Pad (Live Touch Echo)."
             )
         }
-
-        if (
-            preferredMode == RecordingMode.ACCESSIBILITY_MOTION &&
-            apiLevel >= API_LEVEL_ANDROID_14 &&
-            accessibilityConnected
-        ) {
-            return RecordingRouteDecision(
-                pipeline = ActiveRecordingPipeline.ACCESSIBILITY_MOTION,
-                reason = "Using Android 14+ Accessibility Motion Capture."
-            )
-        }
-
-        val fallbackNote = if (preferDirectMode && status.state == DirectConnectionState.FALLBACK_DISCONNECTED) {
-            "Direct Mode disconnected; automatically fell back to Overlay Touch Pad + Live Touch Echo."
-        } else {
-            "Using Overlay Touch Pad + Live Touch Echo."
-        }
-        return RecordingRouteDecision(
-            pipeline = ActiveRecordingPipeline.OVERLAY_TOUCH_PAD,
-            reason = fallbackNote
-        )
     }
 
     /**

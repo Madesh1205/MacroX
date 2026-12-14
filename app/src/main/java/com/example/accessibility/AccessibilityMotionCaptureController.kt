@@ -57,7 +57,18 @@ data class MotionCaptureDiagnostics(
     val lastActionMasked: Int,
     val lastPointerCount: Int,
     val lastStatusNote: String
-)
+) {
+    fun formatZeroEventHint(): String = when {
+        hasTouchExplorationConflict ->
+            "Touch Exploration (e.g. TalkBack) is ON and blocks Android 14+ Accessibility touch capture. Disable it or switch to Overlay Pad / Direct Mode."
+        eventsReceivedCount == 0L ->
+            "Android delivered 0 touch events to AccessibilityService ($lastStatusNote). Check Accessibility is enabled or switch to Overlay Pad / Direct Mode."
+        eventsForwardedCount == 0L && eventsFilteredOutCount > 0L ->
+            "Accessibility received $eventsReceivedCount event(s) (source=0x${lastEventSource.toString(16)}) but none were touchscreen touches while REC was active."
+        else ->
+            "No gestures captured yet — tap ● and perform taps/swipes on screen first."
+    }
+}
 
 /**
  * Manages Android 14+ (API 34+) AccessibilityService touchscreen motion capture independently
@@ -340,6 +351,11 @@ class AccessibilityMotionCaptureController(
                     toolbarEventsConsumedCount++
                     return@synchronized MotionEventRouteDecision.ConsumedByToolbar(triggerTap = false)
                 }
+            }
+
+            else -> {
+                eventsFilteredOutCount++
+                return@synchronized MotionEventRouteDecision.Ignored("non_touch_action_${actionName(actionMasked)}")
             }
         }
 

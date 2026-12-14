@@ -90,13 +90,24 @@ fun RecordingScreen(
 ) {
     var selectedMode by remember(preferredMode, compatibilityReport.supportsAccessibilityMotionCapture) {
         mutableStateOf(
-            if (preferredMode == RecordingMode.ACCESSIBILITY_MOTION && compatibilityReport.supportsAccessibilityMotionCapture) {
-                RecordingMode.ACCESSIBILITY_MOTION
-            } else {
-                RecordingMode.OVERLAY_CAPTURE
+            when (preferredMode) {
+                RecordingMode.DIRECT_CAPTURE -> if (BuildConfig.DIRECT_MODE_ENABLED) {
+                    RecordingMode.DIRECT_CAPTURE
+                } else {
+                    RecordingMode.OVERLAY_CAPTURE
+                }
+                RecordingMode.ACCESSIBILITY_MOTION -> if (compatibilityReport.supportsAccessibilityMotionCapture) {
+                    RecordingMode.ACCESSIBILITY_MOTION
+                } else {
+                    RecordingMode.OVERLAY_CAPTURE
+                }
+                RecordingMode.OVERLAY_CAPTURE -> RecordingMode.OVERLAY_CAPTURE
             }
         )
     }
+    val isDirectCaptureReady = BuildConfig.DIRECT_MODE_ENABLED &&
+        directStatus.isActive &&
+        directStatus.capabilities.canCaptureRawTouch
 
     val isSessionActive = isRecordingOverlayActive || recordingState.status != RecordingStatus.IDLE
     val distinctFingers = remember(recordingState.recordedStrokes, recordingState.activeFingerTrails) {
@@ -187,6 +198,7 @@ fun RecordingScreen(
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = when (recordingState.mode) {
+                                    RecordingMode.DIRECT_CAPTURE -> "Direct Mode · Passive Hardware Capture (${directStatus.channel.label})"
                                     RecordingMode.ACCESSIBILITY_MOTION -> "Android 14+ Accessibility Motion Capture"
                                     RecordingMode.OVERLAY_CAPTURE -> "Overlay Touch Pad (${if (recordingState.isPassthrough) "Game Passthrough" else "Capturing Touches"})"
                                 },
@@ -329,48 +341,67 @@ fun RecordingScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = compatibilityReport.recordingCapabilitySummary,
+                            text = "Choose exactly which recording engine to run. Selecting one mode never overrides another.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
-                        if (BuildConfig.DIRECT_MODE_ENABLED &&
-                            directStatus.isActive &&
-                            preferDirectMode &&
-                            directStatus.capabilities.canCaptureRawTouch
-                        ) {
-                            Spacer(Modifier.height(10.dp))
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = StatusSuccess.copy(alpha = 0.12f),
-                                border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable(onClick = onOpenActivationCenter)
-                                    .testTag("record_direct_active_banner")
-                            ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(
-                                        text = "Direct Passive Capture Active (${directStatus.channel.label})",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = StatusSuccess
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = "Recording will read raw touchscreen events passively without blocking game touches or triggering Live Touch Echo. The mode below stays ready as your automatic fallback.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TextSecondary
-                                    )
-                                }
-                            }
-                        }
                         Spacer(Modifier.height(12.dp))
 
+                        if (BuildConfig.DIRECT_MODE_ENABLED) {
+                            CaptureModeTile(
+                                title = "Direct Mode (Passive Hardware)",
+                                badge = when {
+                                    isDirectCaptureReady -> "Ready · ${directStatus.channel.label}"
+                                    directStatus.isActive -> "No Touch Access"
+                                    else -> "Activation Needed"
+                                },
+                                badgeColor = when {
+                                    isDirectCaptureReady -> StatusSuccess
+                                    directStatus.isActive -> StatusWarning
+                                    else -> TextSecondary
+                                },
+                                description = when {
+                                    isDirectCaptureReady ->
+                                        "Reads raw hardware touch events directly without blocking game touches or using Live Echo."
+                                    directStatus.isActive ->
+                                        directStatus.capabilities.captureDiagnostic
+                                            ?: "Direct Helper is connected, but raw /dev/input touch access is unavailable on this device."
+                                    else ->
+                                        "Zero-interception hardware touch recording via Direct Helper (Shizuku, Wireless ADB, or USB ADB)."
+                                },
+                                selected = selectedMode == RecordingMode.DIRECT_CAPTURE,
+                                enabled = true,
+                                testTag = "capture_mode_direct",
+                                onClick = {
+                                    selectedMode = RecordingMode.DIRECT_CAPTURE
+                                    onSelectPreferredMode(RecordingMode.DIRECT_CAPTURE)
+                                }
+                            )
+
+                            if (selectedMode == RecordingMode.DIRECT_CAPTURE && !isDirectCaptureReady) {
+                                Spacer(Modifier.height(8.dp))
+                                SecondaryButton(
+                                    text = if (directStatus.isActive) "Inspect Direct Mode Diagnostics" else "Activate Direct Mode",
+                                    accentColor = BrightPurple,
+                                    borderColor = ElectricPurple.copy(alpha = 0.55f),
+                                    onClick = onOpenActivationCenter,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("record_open_direct_activation_btn")
+                                )
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+                        }
+
                         CaptureModeTile(
-                            title = "Overlay Touch Pad",
+                            title = "Overlay Touch Pad (Live Echo)",
                             badge = "Android 10–15",
-                            description = "Translucent capture layer with Live Touch Echo (~30–80ms echo delay to open game menus) plus a 1-tap GAME/PAD passthrough toggle.",
+                            description = "Translucent capture layer with Live Touch Echo (~30–80ms echo delay into games) plus a 1-tap GAME/ECHO passthrough toggle.",
                             selected = selectedMode == RecordingMode.OVERLAY_CAPTURE,
                             enabled = true,
+                            testTag = "capture_mode_overlay",
                             onClick = {
                                 selectedMode = RecordingMode.OVERLAY_CAPTURE
                                 onSelectPreferredMode(RecordingMode.OVERLAY_CAPTURE)
@@ -383,12 +414,13 @@ fun RecordingScreen(
                             title = "Accessibility Motion Capture",
                             badge = if (compatibilityReport.supportsAccessibilityMotionCapture) "Android 14+" else "Unavailable",
                             description = if (compatibilityReport.supportsAccessibilityMotionCapture) {
-                                "Uses AccessibilityService.onMotionEvent() with SOURCE_TOUCHSCREEN. Tap toolbar Pause or Volume Down to resume game touch."
+                                "Uses AccessibilityService.onMotionEvent() independently (no Direct Helper, no Live Echo). Tap A11Y on dock or Volume Down to pause."
                             } else {
                                 "Not supported on ${compatibilityReport.androidVersionLabel}. Android 10–13 does not expose system motion-event APIs to apps."
                             },
                             selected = selectedMode == RecordingMode.ACCESSIBILITY_MOTION,
                             enabled = compatibilityReport.supportsAccessibilityMotionCapture,
+                            testTag = "capture_mode_accessibility",
                             onClick = {
                                 if (compatibilityReport.supportsAccessibilityMotionCapture) {
                                     selectedMode = RecordingMode.ACCESSIBILITY_MOTION
@@ -424,11 +456,11 @@ fun RecordingScreen(
                         PermissionStatusRow(
                             title = "Accessibility Service",
                             subtitle = if (permissionStatus.isPlaybackReady) {
-                                "Connected for replay & API 34+ capture"
+                                "Connected for replay, Live Echo & API 34+ capture"
                             } else if (selectedMode == RecordingMode.ACCESSIBILITY_MOTION) {
                                 "Required for Android 14+ motion capture"
                             } else {
-                                "Required when replaying your recorded macro"
+                                "Required when replaying your recorded macro (or using Live Echo)"
                             },
                             isGranted = permissionStatus.isPlaybackReady,
                             actionLabel = if (permissionStatus.isPlaybackReady) null else "Enable",
@@ -440,10 +472,18 @@ fun RecordingScreen(
 
                 // 3. Primary Start Recording Button
                 item {
-                    val canStart = permissionStatus.overlayGranted &&
-                        (selectedMode != RecordingMode.ACCESSIBILITY_MOTION || permissionStatus.isPlaybackReady)
+                    val canStart = permissionStatus.overlayGranted && when (selectedMode) {
+                        RecordingMode.DIRECT_CAPTURE -> isDirectCaptureReady
+                        RecordingMode.ACCESSIBILITY_MOTION -> permissionStatus.isPlaybackReady
+                        RecordingMode.OVERLAY_CAPTURE -> true
+                    }
+                    val startLabel = when (selectedMode) {
+                        RecordingMode.DIRECT_CAPTURE -> "Start Direct Recording"
+                        RecordingMode.ACCESSIBILITY_MOTION -> "Start Accessibility Recording"
+                        RecordingMode.OVERLAY_CAPTURE -> "Start Overlay Pad Recording"
+                    }
                     PrimaryPurpleButton(
-                        text = "Start Recording",
+                        text = startLabel,
                         icon = MacroXIcons.FiberManualRecordFilled,
                         enabled = canStart,
                         onClick = { onLaunchRecordingOverlay(selectedMode) },
@@ -514,6 +554,8 @@ private fun CaptureModeTile(
     description: String,
     selected: Boolean,
     enabled: Boolean,
+    badgeColor: androidx.compose.ui.graphics.Color? = null,
+    testTag: String? = null,
     onClick: () -> Unit
 ) {
     Surface(
@@ -529,6 +571,7 @@ private fun CaptureModeTile(
         ),
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .clickable(enabled = enabled, onClick = onClick)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -540,13 +583,16 @@ private fun CaptureModeTile(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
-                    color = if (enabled) TextPrimary else TextMuted
+                    color = if (enabled) TextPrimary else TextMuted,
+                    modifier = Modifier.weight(1f)
                 )
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = badge,
                     style = MaterialTheme.typography.labelMedium,
                     color = when {
                         !enabled -> TextMuted
+                        badgeColor != null -> badgeColor
                         selected -> BrightPurple
                         else -> TextSecondary
                     }

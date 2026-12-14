@@ -398,8 +398,8 @@ fun ActivationCenterScreen(
                     )
                     Spacer(Modifier.height(10.dp))
                     SettingsRow(
-                        title = "Prefer Direct Mode When Active",
-                        subtitle = "Uses passive raw touch capture and direct injection automatically when Direct Helper is connected",
+                        title = "Prefer Direct Mode for Playback",
+                        subtitle = "Uses Direct Touch Injection automatically for macro playback & hold-to-repeat when active. Recording mode (Direct, Overlay Pad, or Accessibility) is chosen explicitly on the Record tab.",
                         trailing = {
                             Switch(
                                 checked = settings.preferDirectMode,

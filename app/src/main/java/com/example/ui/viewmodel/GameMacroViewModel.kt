@@ -170,8 +170,11 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
             apiLevel = Build.VERSION.SDK_INT,
             accessibilityConnected = perms.isPlaybackReady
         )
-        if (route.pipeline != ActiveRecordingPipeline.DIRECT_PASSIVE &&
-            mode == RecordingMode.ACCESSIBILITY_MOTION &&
+        if (mode == RecordingMode.DIRECT_CAPTURE && route.pipeline != ActiveRecordingPipeline.DIRECT_PASSIVE) {
+            emitMessage(route.reason)
+            return false
+        }
+        if (mode == RecordingMode.ACCESSIBILITY_MOTION &&
             (!compatibilityReport.supportsAccessibilityMotionCapture || !perms.isPlaybackReady)
         ) {
             emitMessage("Android 14+ Motion Capture requires the Accessibility Service enabled.")
@@ -186,10 +189,13 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
             emitMessage("Could not start floating recording service. Check overlay permission and battery restrictions.")
             return false
         }
-        if (route.pipeline == ActiveRecordingPipeline.DIRECT_PASSIVE) {
-            emitMessage("Direct Mode passive recording ready — switch to your game and press REC.")
-        } else {
-            emitMessage("Recording toolbar active — switch to your game and press REC.")
+        when (mode) {
+            RecordingMode.DIRECT_CAPTURE ->
+                emitMessage("Direct Mode passive recording ready — switch to your game and press REC.")
+            RecordingMode.ACCESSIBILITY_MOTION ->
+                emitMessage("Accessibility Motion Capture ready — switch to your game and press REC.")
+            RecordingMode.OVERLAY_CAPTURE ->
+                emitMessage("Overlay Touch Pad ready — switch to your game and press REC.")
         }
         return true
     }

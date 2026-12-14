@@ -110,8 +110,9 @@ class DirectEngineClient(
         val parsed = DirectIpcProtocol.parseResponse(outcome.responseLine)
 
         if (parsed == null || !parsed.isOk) {
+            val sockDetail = outcome.errorDetail?.let { " ($it)" }.orEmpty()
             val errReason = parsed?.reason
-                ?: "Direct Helper did not respond on 127.0.0.1:$port."
+                ?: "Direct Helper did not respond on 127.0.0.1:$port$sockDetail."
             _status.value = DirectEngineStatus(
                 state = DirectConnectionState.INACTIVE,
                 channel = DirectActivationChannel.NONE,
@@ -515,7 +516,8 @@ class DirectEngineClient(
 
     private data class OneShotResult(
         val requestSent: Boolean,
-        val responseLine: String?
+        val responseLine: String?,
+        val errorDetail: String? = null
     )
 
     private fun sendOneShotRequest(port: Int, payload: String, timeoutMs: Int): OneShotResult {
@@ -533,8 +535,10 @@ class DirectEngineClient(
                 requestSent = true
                 OneShotResult(requestSent = true, responseLine = reader.readLine())
             }
-        } catch (_: Throwable) {
-            OneShotResult(requestSent = requestSent, responseLine = null)
+        } catch (t: Throwable) {
+            val msg = t.message?.takeIf { it.isNotBlank() }?.let { "${t.javaClass.simpleName}: $it" }
+                ?: t.javaClass.simpleName
+            OneShotResult(requestSent = requestSent, responseLine = null, errorDetail = msg)
         }
     }
 

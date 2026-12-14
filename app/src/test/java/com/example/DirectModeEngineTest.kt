@@ -499,19 +499,36 @@ class DirectModeEngineTest {
         )
         val router = RecordingRouter(directEngine = fakeEngine, directModeFeatureEnabled = true)
 
-        // When active & preferred -> DIRECT_PASSIVE
+        // Explicit DIRECT_CAPTURE routes to DIRECT_PASSIVE when Direct Helper is active
         val directDecision = router.resolvePipeline(
-            preferredMode = RecordingMode.OVERLAY_CAPTURE,
+            preferredMode = RecordingMode.DIRECT_CAPTURE,
             preferDirectMode = true,
             apiLevel = 31,
             accessibilityConnected = true
         )
         assertEquals(ActiveRecordingPipeline.DIRECT_PASSIVE, directDecision.pipeline)
 
+        // Strict isolation: choosing OVERLAY_CAPTURE or ACCESSIBILITY_MOTION is NEVER hijacked into DIRECT_PASSIVE
+        val explicitOverlayDecision = router.resolvePipeline(
+            preferredMode = RecordingMode.OVERLAY_CAPTURE,
+            preferDirectMode = true,
+            apiLevel = 34,
+            accessibilityConnected = true
+        )
+        assertEquals(ActiveRecordingPipeline.OVERLAY_TOUCH_PAD, explicitOverlayDecision.pipeline)
+
+        val explicitA11yDecision = router.resolvePipeline(
+            preferredMode = RecordingMode.ACCESSIBILITY_MOTION,
+            preferDirectMode = true,
+            apiLevel = 34,
+            accessibilityConnected = true
+        )
+        assertEquals(ActiveRecordingPipeline.ACCESSIBILITY_MOTION, explicitA11yDecision.pipeline)
+
         // Record a stroke via Direct passive frames
         var nowMs = 100L
         val recordingEngine = RecordingEngine(clockProvider = { nowMs })
-        recordingEngine.prepareSession(RecordingMode.OVERLAY_CAPTURE, 1080, 2400, 1)
+        recordingEngine.prepareSession(RecordingMode.DIRECT_CAPTURE, 1080, 2400, 1)
         recordingEngine.startRecording(1080, 2400, 1)
         router.forwardDirectFrame(
             recordingEngine,
@@ -541,7 +558,16 @@ class DirectModeEngineTest {
         assertEquals(1, preserved)
         assertEquals(RecordingStatus.PAUSED, recordingEngine.state.value.status)
 
-        // Next route decision automatically falls back to Overlay Touch Pad on Android 12 (API 31)
+        // Explicit DIRECT_CAPTURE reports DIRECT_UNAVAILABLE honestly when disconnected
+        val unavailableDirect = router.resolvePipeline(
+            preferredMode = RecordingMode.DIRECT_CAPTURE,
+            preferDirectMode = true,
+            apiLevel = 34,
+            accessibilityConnected = true
+        )
+        assertEquals(ActiveRecordingPipeline.DIRECT_UNAVAILABLE, unavailableDirect.pipeline)
+
+        // Overlay Touch Pad works on Android 12 (API 31)
         val fallbackDecision = router.resolvePipeline(
             preferredMode = RecordingMode.OVERLAY_CAPTURE,
             preferDirectMode = true,
@@ -550,7 +576,7 @@ class DirectModeEngineTest {
         )
         assertEquals(ActiveRecordingPipeline.OVERLAY_TOUCH_PAD, fallbackDecision.pipeline)
 
-        // On Android 14+ (API 34) with ACCESSIBILITY_MOTION preferred, falls back to Accessibility Motion
+        // Android 14+ (API 34) with ACCESSIBILITY_MOTION routes cleanly to Accessibility Motion
         val api34Decision = router.resolvePipeline(
             preferredMode = RecordingMode.ACCESSIBILITY_MOTION,
             preferDirectMode = true,
