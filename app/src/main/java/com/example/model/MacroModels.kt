@@ -113,7 +113,9 @@ data class AppSettings(
     val preferDirectMode: Boolean = true,
     val autoFallbackOnDisconnect: Boolean = true,
     val lastDirectActivationChannel: com.example.direct.DirectActivationChannel =
-        com.example.direct.DirectActivationChannel.NONE
+        com.example.direct.DirectActivationChannel.NONE,
+    val accessibilityDisclosureVersion: Int = 0,
+    val accessibilityDisclosureAcceptedAtMs: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)

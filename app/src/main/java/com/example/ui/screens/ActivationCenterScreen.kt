@@ -90,7 +90,7 @@ import com.example.ui.theme.TextSecondary
 
 private enum class ActivationChannelTab(val label: String) {
     SHIZUKU("Shizuku"),
-    WIRELESS_ADB("Wireless ADB"),
+    WIRELESS_ADB("Wireless"),
     USB_ADB("USB ADB")
 }
 
@@ -779,9 +779,9 @@ private fun WirelessAdbChannelCard(
         if (wirelessState.isSupportedOnDevice) {
             PrimaryPurpleButton(
                 text = if (notificationsGranted) {
-                    "Show Pairing Notification & Open Settings"
+                    "Pairing Notification & Settings"
                 } else {
-                    "Allow Notifications & Open Pairing Setup"
+                    "Allow Notifications & Pair"
                 },
                 icon = Icons.Default.Notifications,
                 enabled = !wirelessState.isBusy,
@@ -805,7 +805,7 @@ private fun WirelessAdbChannelCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 SecondaryButton(
-                    text = "Developer Options",
+                    text = "Dev Options",
                     icon = Icons.Default.Settings,
                     accentColor = BrightPurple,
                     borderColor = ElectricPurple.copy(alpha = 0.55f),

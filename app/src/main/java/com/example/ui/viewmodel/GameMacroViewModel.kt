@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.lifecycle.AndroidViewModel
@@ -18,6 +19,7 @@ import com.example.direct.activation.WirelessAdbDiscoveryState
 import com.example.model.AppSettings
 import com.example.model.FloatingButtonConfig
 import com.example.model.MacroData
+import com.example.model.MacroJsonSerializer
 import com.example.model.MacroSortOption
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
@@ -28,8 +30,10 @@ import com.example.overlay.ScreenBox
 import com.example.permissions.DeviceCompatibilityReport
 import com.example.permissions.PermissionStatus
 import com.example.permissions.PermissionsManager
+import com.example.playback.ActiveMacroPlayback
 import com.example.playback.PlaybackState
 import com.example.recording.RecordingSessionState
+import com.example.update.UpdateUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,6 +59,7 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     private val directCoordinator = container.directCoordinator
     private val recordingRouter = container.recordingRouter
     private val playbackRouter = container.playbackRouter
+    private val updateCoordinator = container.updateCoordinator
 
     val compatibilityReport: DeviceCompatibilityReport = PermissionsManager.getCompatibilityReport()
 
@@ -86,12 +91,14 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     val playbackState: StateFlow<PlaybackState> = playbackEngine.state
+    val activePlaybacks: StateFlow<Map<Long, ActiveMacroPlayback>> = playbackEngine.activePlaybacks
     val recordingState: StateFlow<RecordingSessionState> = recordingEngine.state
     val isMacroOverlayActive: StateFlow<Boolean> = OverlayServiceState.isMacroOverlayActive
     val isRecordingOverlayActive: StateFlow<Boolean> = OverlayServiceState.isRecordingOverlayActive
     val directStatus: StateFlow<DirectEngineStatus> = directCoordinator.engineStatus
     val shizukuStatus: StateFlow<ShizukuStatusSnapshot> = directCoordinator.shizukuStatus
     val wirelessDiscoveryState: StateFlow<WirelessAdbDiscoveryState> = directCoordinator.wirelessDiscoveryState
+    val updateUiState: StateFlow<UpdateUiState> = updateCoordinator.uiState
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -140,11 +147,14 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
                 AccessibilityServiceBridge.volumeUpHoldEnabled = cfg.volumeUpHoldToRepeat
             }
         }
+        // Non-blocking, interval-throttled startup check (runs once per app process)
+        updateCoordinator.checkOnAppStart()
     }
 
     fun refreshPermissions() {
         _permissionStatus.value = PermissionsManager.getPermissionStatus(appContext)
         directCoordinator.shizukuManager.refreshStatus()
+        updateCoordinator.onHostResumed()
     }
 
     fun updateSearchQuery(query: String) {
@@ -327,7 +337,7 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     fun deleteMacro(id: Long) {
         viewModelScope.launch {
             if (playbackEngine.isPlayingMacro(id)) {
-                playbackEngine.stopAll()
+                playbackEngine.stopMacro(id)
             }
             macroRepository.deleteMacro(id)
             emitMessage("Deleted macro.")
@@ -460,8 +470,16 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    // HIGH-06: Fast metadata check before opening the stream when the provider
+                    // exposes a file size; readBoundedUtf8() still enforces the exact byte cap.
+                    val reportedSize = queryContentSizeBytes(uri)
+                    if (reportedSize != null && reportedSize > MacroJsonSerializer.MAX_IMPORT_BYTES) {
+                        throw IllegalArgumentException(
+                            "Macro JSON file exceeds the 5.0 MB import safety limit."
+                        )
+                    }
                     val content = appContext.contentResolver.openInputStream(uri)?.use { stream ->
-                        stream.bufferedReader(Charsets.UTF_8).readText()
+                        MacroJsonSerializer.readBoundedUtf8(stream).getOrThrow()
                     } ?: throw IllegalStateException("Unable to read selected JSON file.")
                     macroRepository.importMacrosFromJson(content).getOrThrow()
                 }
@@ -472,6 +490,25 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
                 emitMessage("Import failed: ${err.message}")
             }
         }
+    }
+
+    private fun queryContentSizeBytes(uri: Uri): Long? {
+        return runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val colIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (colIdx >= 0 && cursor.moveToFirst() && !cursor.isNull(colIdx)) {
+                    cursor.getLong(colIdx).takeIf { it >= 0L }
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 
     // Settings updates
@@ -501,6 +538,16 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setAutoFallbackOnDisconnect(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.updateAutoFallbackOnDisconnect(enabled)
+    }
+
+    fun recordAccessibilityDisclosureConsent(
+        version: Int = com.example.permissions.AccessibilityDisclosurePolicy.CURRENT_DISCLOSURE_VERSION
+    ) = viewModelScope.launch {
+        settingsRepository.recordAccessibilityDisclosureConsent(version = version)
+    }
+
+    fun notifyAccessibilityDisclosureDeclined() {
+        emitMessage("Accessibility Service not enabled. You can still edit macros, use Overlay Pad recording, or activate Direct Mode.")
     }
 
     fun activateWithShizuku() {
@@ -617,6 +664,40 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun notifyCopied(label: String) {
         emitMessage("Copied $label to clipboard.")
+    }
+
+    // --- In-App Automatic Update Actions ---
+
+    fun checkForUpdatesManual() {
+        updateCoordinator.checkForUpdatesManual()
+    }
+
+    fun startUpdateDownload() {
+        updateCoordinator.startDownload()
+    }
+
+    fun cancelUpdateDownload() {
+        updateCoordinator.cancelDownload()
+    }
+
+    fun installVerifiedUpdate() {
+        updateCoordinator.installVerifiedUpdate()
+    }
+
+    fun openUpdateDialog() {
+        updateCoordinator.openUpdateDialog()
+    }
+
+    fun dismissUpdateDialog() {
+        updateCoordinator.dismissUpdateDialog()
+    }
+
+    fun openInstallPermissionSettings() {
+        updateCoordinator.openInstallPermissionSettings()
+    }
+
+    fun dismissInstallPermissionDialog() {
+        updateCoordinator.dismissInstallPermissionDialog()
     }
 
     private fun currentScreenSize(): Pair<Int, Int> {

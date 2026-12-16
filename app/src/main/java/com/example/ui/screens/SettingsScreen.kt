@@ -45,8 +45,10 @@ import com.example.model.RepeatMode
 import com.example.permissions.DeviceCompatibilityReport
 import com.example.permissions.PermissionStatus
 import com.example.ui.components.PermissionStatusRow
+import com.example.ui.components.SettingsAboutUpdatePanel
 import com.example.ui.components.SettingsRow
 import com.example.ui.components.SettingsSection
+import com.example.update.UpdateUiState
 import com.example.ui.theme.BrightPurple
 import com.example.ui.theme.ButtonColorPresets
 import com.example.ui.theme.ElectricPurple
@@ -91,8 +93,13 @@ fun SettingsScreen(
     onSetDefaultButtonAppearance: (Long, Int, Float) -> Unit,
     onSetPanelCollapsedByDefault: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onReviewAccessibilityDisclosure: () -> Unit = {},
     onOpenOverlaySettings: () -> Unit,
-    onRequestNotificationPermission: () -> Unit
+    onRequestNotificationPermission: () -> Unit,
+    updateUiState: UpdateUiState = UpdateUiState(),
+    onCheckForUpdates: () -> Unit = {},
+    onOpenUpdateDialog: () -> Unit = {},
+    onInstallReadyUpdate: () -> Unit = {},
 ) {
     Box(
         modifier = Modifier
@@ -591,6 +598,27 @@ fun SettingsScreen(
                         testTag = "settings_accessibility_btn"
                     )
                     SectionDivider()
+                    SettingsRow(
+                        title = "Accessibility Disclosure",
+                        subtitle = if (settings.accessibilityDisclosureVersion >= com.example.permissions.AccessibilityDisclosurePolicy.CURRENT_DISCLOSURE_VERSION) {
+                            "Consent recorded locally (v${settings.accessibilityDisclosureVersion}) · Tap to review disclosure"
+                        } else {
+                            "Review how MacroX uses Accessibility before enabling it"
+                        },
+                        valueText = if (settings.accessibilityDisclosureVersion >= com.example.permissions.AccessibilityDisclosurePolicy.CURRENT_DISCLOSURE_VERSION) {
+                            "Accepted v${settings.accessibilityDisclosureVersion}"
+                        } else {
+                            "Review"
+                        },
+                        valueColor = if (settings.accessibilityDisclosureVersion >= com.example.permissions.AccessibilityDisclosurePolicy.CURRENT_DISCLOSURE_VERSION) {
+                            StatusSuccess
+                        } else {
+                            BrightPurple
+                        },
+                        onClick = onReviewAccessibilityDisclosure,
+                        modifier = Modifier.testTag("settings_accessibility_disclosure_row")
+                    )
+                    SectionDivider()
                     PermissionStatusRow(
                         title = "Overlay Permission",
                         subtitle = if (permissionStatus.overlayGranted) {
@@ -700,6 +728,13 @@ fun SettingsScreen(
                         valueColor = TextPrimary
                     )
                     SectionDivider()
+                    SettingsAboutUpdatePanel(
+                        uiState = updateUiState,
+                        onCheckForUpdates = onCheckForUpdates,
+                        onOpenUpdateDialog = onOpenUpdateDialog,
+                        onInstallReadyUpdate = onInstallReadyUpdate,
+                    )
+                    SectionDivider()
                     SettingsRow(
                         title = "Developer",
                         subtitle = stringResource(R.string.brand_credit_crafted),
@@ -709,8 +744,8 @@ fun SettingsScreen(
                     SectionDivider()
                     SettingsRow(
                         title = "Privacy",
-                        subtitle = "No analytics, no login, no remote servers. Network permissions are used solely for local 127.0.0.1 Direct Helper IPC and Android Wireless ADB mDNS discovery.",
-                        valueText = "100% Local",
+                        subtitle = "No analytics, no login, no personal data collection. Network permissions are used only for local 127.0.0.1 Direct Helper IPC, Android Wireless ADB mDNS discovery, and anonymous GitHub Releases update checks.",
+                        valueText = "Zero Telemetry",
                         valueColor = StatusSuccess
                     )
                     SectionDivider()

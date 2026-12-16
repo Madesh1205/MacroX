@@ -1,6 +1,7 @@
 package com.example.direct
 
 import com.example.accessibility.GestureDispatchOutcome
+import com.example.direct.protocol.DirectIpcProtocol
 import com.example.playback.AccessibilityGestureBatchDispatcher
 import com.example.playback.DispatchBatch
 import com.example.playback.GestureBatchDispatcher
@@ -62,6 +63,14 @@ class PlaybackRouter(
         }
     }
 
+    override fun maxBatchStrokeCount(): Int {
+        return if (activeBackend() == ActivePlaybackBackend.DIRECT_INJECTION) {
+            DirectIpcProtocol.MAX_BATCH_STROKES
+        } else {
+            accessibilityDispatcher.maxBatchStrokeCount()
+        }
+    }
+
     override fun maxGestureDurationMs(): Long {
         return if (activeBackend() == ActivePlaybackBackend.DIRECT_INJECTION) {
             GestureScheduler.DEFAULT_MAX_GESTURE_DURATION_MS
@@ -98,10 +107,18 @@ class PlaybackRouter(
         return accessibilityDispatcher.dispatchBatch(batch, gestureId)
     }
 
+    override fun onCancelMacro(macroId: Long, gestureIdPrefix: String) {
+        if (directEngine.status.value.isActive) {
+            cancelScope.launch {
+                runCatching { directEngine.cancelPlayback(gestureIdPrefix) }
+            }
+        }
+    }
+
     override fun onCancelRequested() {
         if (directEngine.status.value.isActive) {
             cancelScope.launch {
-                runCatching { directEngine.cancelPlayback() }
+                runCatching { directEngine.cancelPlayback(null) }
             }
         }
     }
@@ -112,7 +129,7 @@ class PlaybackRouter(
      */
     suspend fun cancelActiveDirectPlayback() {
         if (directEngine.status.value.isActive) {
-            runCatching { directEngine.cancelPlayback() }
+            runCatching { directEngine.cancelPlayback(null) }
         }
     }
 }

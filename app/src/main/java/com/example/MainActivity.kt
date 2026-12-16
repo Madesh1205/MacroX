@@ -52,10 +52,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.permissions.AccessibilityDisclosurePolicy
+import com.example.permissions.AccessibilitySettingsLaunchDecision
 import com.example.permissions.PermissionsManager
 import com.example.playback.PlaybackState
+import com.example.ui.components.AccessibilityDisclosureDialog
+import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.GameMacroBottomNavigation
 import com.example.ui.components.GameMacroNavigationRail
+import com.example.ui.components.InstallPermissionRequiredDialog
 import com.example.ui.components.MacroXIcons
 import com.example.ui.components.NavDestinationItem
 import com.example.ui.components.SaveRecordedMacroDialog
@@ -150,6 +155,7 @@ fun GameMacroApp(
     val wirelessDiscoveryState by viewModel.wirelessDiscoveryState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val sortOption by viewModel.sortOption.collectAsStateWithLifecycle()
+    val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
 
     var pendingExportMacroId by remember { mutableStateOf<Long?>(null) }
 
@@ -179,6 +185,22 @@ fun GameMacroApp(
     }
 
     var openSettingsAfterNotificationGrant by remember { mutableStateOf(false) }
+    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
+
+    val requestOpenAccessibilitySettings: () -> Unit = {
+        when (
+            AccessibilityDisclosurePolicy.evaluateLaunchRequest(
+                consentedVersion = settings.accessibilityDisclosureVersion
+            )
+        ) {
+            AccessibilitySettingsLaunchDecision.SHOW_DISCLOSURE -> {
+                showAccessibilityDisclosure = true
+            }
+            AccessibilitySettingsLaunchDecision.OPEN_SYSTEM_SETTINGS -> {
+                PermissionsManager.openAccessibilitySettings(context)
+            }
+        }
+    }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
@@ -282,7 +304,7 @@ fun GameMacroApp(
                                 },
                                 onSetDefaultSpeed = viewModel::setDefaultSpeed,
                                 onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
-                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenAccessibilitySettings = requestOpenAccessibilitySettings,
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
                                 onPlayOrStopMacro = { macro ->
                                     if (playbackState is PlaybackState.Playing &&
@@ -377,7 +399,7 @@ fun GameMacroApp(
                                 onStopAndSaveRecording = viewModel::stopAndFinalizeRecordingInSession,
                                 onCancelRecording = viewModel::cancelRecordingInSession,
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
-                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenAccessibilitySettings = requestOpenAccessibilitySettings,
                                 onOpenActivationCenter = {
                                     navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
                                 }
@@ -430,7 +452,8 @@ fun GameMacroApp(
                                 onSetAutoCreateButtonOnQuickSave = viewModel::setAutoCreateButtonOnQuickSave,
                                 onSetDefaultButtonAppearance = viewModel::setDefaultButtonAppearance,
                                 onSetPanelCollapsedByDefault = viewModel::setPanelCollapsedByDefault,
-                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenAccessibilitySettings = requestOpenAccessibilitySettings,
+                                onReviewAccessibilityDisclosure = { showAccessibilityDisclosure = true },
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
                                 onRequestNotificationPermission = {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -438,7 +461,11 @@ fun GameMacroApp(
                                     } else {
                                         PermissionsManager.openAppNotificationSettings(context)
                                     }
-                                }
+                                },
+                                updateUiState = updateUiState,
+                                onCheckForUpdates = viewModel::checkForUpdatesManual,
+                                onOpenUpdateDialog = viewModel::openUpdateDialog,
+                                onInstallReadyUpdate = viewModel::installVerifiedUpdate,
                             )
                         }
 
@@ -504,7 +531,7 @@ fun GameMacroApp(
                                 onOpenActivationCenter = {
                                     navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
                                 },
-                                onOpenAccessibilitySettings = { PermissionsManager.openAccessibilitySettings(context) },
+                                onOpenAccessibilitySettings = requestOpenAccessibilitySettings,
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) }
                             )
                         }
@@ -541,6 +568,43 @@ fun GameMacroApp(
                 }
             },
             onDiscard = { viewModel.discardPendingRecordedMacro() }
+        )
+    }
+
+    val availableUpdate = updateUiState.availableUpdate
+    if (updateUiState.showUpdateDialog && availableUpdate != null) {
+        AppUpdateDialog(
+            uiState = updateUiState,
+            manifest = availableUpdate,
+            onUpdateNow = viewModel::startUpdateDownload,
+            onCancelDownload = viewModel::cancelUpdateDownload,
+            onInstallNow = viewModel::installVerifiedUpdate,
+            onDismissLater = viewModel::dismissUpdateDialog,
+        )
+    }
+
+    if (updateUiState.showInstallPermissionDialog) {
+        InstallPermissionRequiredDialog(
+            onOpenSettings = viewModel::openInstallPermissionSettings,
+            onDismiss = viewModel::dismissInstallPermissionDialog,
+        )
+    }
+
+    if (showAccessibilityDisclosure) {
+        AccessibilityDisclosureDialog(
+            disclosureVersion = AccessibilityDisclosurePolicy.CURRENT_DISCLOSURE_VERSION,
+            alreadyConsentedVersion = settings.accessibilityDisclosureVersion,
+            onAgreeAndContinue = {
+                showAccessibilityDisclosure = false
+                viewModel.recordAccessibilityDisclosureConsent(
+                    AccessibilityDisclosurePolicy.CURRENT_DISCLOSURE_VERSION
+                )
+                PermissionsManager.openAccessibilitySettings(context)
+            },
+            onDecline = {
+                showAccessibilityDisclosure = false
+                viewModel.notifyAccessibilityDisclosureDeclined()
+            }
         )
     }
 }

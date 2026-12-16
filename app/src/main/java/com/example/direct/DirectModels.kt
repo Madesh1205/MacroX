@@ -117,4 +117,6 @@ interface DirectEngine {
     ): GestureDispatchOutcome
 
     suspend fun cancelPlayback(): Result<Unit>
+
+    suspend fun cancelPlayback(gestureIdPrefix: String?): Result<Unit> = cancelPlayback()
 }

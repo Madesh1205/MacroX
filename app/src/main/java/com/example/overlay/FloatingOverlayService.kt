@@ -84,6 +84,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.abs
@@ -212,6 +213,9 @@ class FloatingOverlayService : Service() {
     private var isFloatingButtonHoldActive: Boolean = false
     private var isVolumeUpHoldActive: Boolean = false
     private var dockPlayHoldController: HoldTriggerTouchController? = null
+    private val holdSessionCoordinator by lazy {
+        HoldPlaybackSessionCoordinator(container.playbackEngine)
+    }
     private var directHoldMonitorJob: Job? = null
     @Volatile
     private var isDirectHoldMonitorActive: Boolean = false
@@ -220,6 +224,7 @@ class FloatingOverlayService : Service() {
     // Coroutine observers
     private var dataObserverJob: Job? = null
     private var playbackObserverJob: Job? = null
+    private var activePlaybacksObserverJob: Job? = null
     private var recTimerJob: Job? = null
     private var recStateObserverJob: Job? = null
     private var a11yDisconnectObserverJob: Job? = null
@@ -227,6 +232,9 @@ class FloatingOverlayService : Service() {
     private var directCaptureControlJob: Job? = null
     private var directFrameConsumerJob: Job? = null
     private var directFrameChannel: Channel<DirectTouchEventFrame>? = null
+    private val floatingButtonToggleController by lazy {
+        FloatingMacroButtonToggleController(container.playbackEngine)
+    }
     private val directDockTouchFilter = DirectDockTouchFilter()
 
     private val autoHideController: DockAutoHideController by lazy {
@@ -460,12 +468,20 @@ class FloatingOverlayService : Service() {
         liveEchoSessionJob?.cancel()
         liveEchoSessionJob = null
         container.recordingEngine.setOnGestureClusterCompleted(null)
+        if (dockState == DockState.DOCK_RECORDING && !isSavingRecording) {
+            container.recordingEngine.cancelSession()
+        }
         cancelAllActiveHoldTriggers()
+        floatingButtonToggleController.clearAll()
         container.playbackEngine.stopAll()
+        dispatchDirectCancelPlaybackDetached()
         AccessibilityServiceBridge.registerEmergencyStopListener(null)
         AccessibilityServiceBridge.registerVolumeUpHoldListeners(null, null)
         AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
         AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
+        // HIGH-08: Teardown all overlay views and dispatch Direct Helper capture shutdown on
+        // container.applicationScope BEFORE cancelling serviceScope so stopCapture() is never
+        // cancelled mid-flight during Service.onDestroy().
         teardownAllOverlayViews()
         serviceScope.cancel()
         super.onDestroy()
@@ -538,7 +554,7 @@ class FloatingOverlayService : Service() {
         playbackObserverJob = serviceScope.launch {
             container.playbackEngine.state.collect { state ->
                 updatePlaybackIndicators(state)
-                updateButtonHighlights(state)
+                updateButtonHighlights()
                 when (state) {
                     is PlaybackState.Error -> {
                         if (state.message != lastToastErrorMessage) {
@@ -557,6 +573,13 @@ class FloatingOverlayService : Service() {
                         ).show()
                     }
                 }
+            }
+        }
+
+        activePlaybacksObserverJob?.cancel()
+        activePlaybacksObserverJob = serviceScope.launch {
+            container.playbackEngine.activePlaybacks.collect {
+                updateButtonHighlights()
             }
         }
 
@@ -601,7 +624,7 @@ class FloatingOverlayService : Service() {
                 updateDirectStatusPill(directStatus)
                 if (wasDirectActive && !directStatus.isActive) {
                     if (isDirectHoldMonitorActive) {
-                        stopHoldFromHardwareRelease()
+                        stopHoldFromHardwareRelease(sessionSeq = null)
                     }
                     if (isDirectPassiveRecording && dockState == DockState.DOCK_RECORDING) {
                         isDirectPassiveRecording = false
@@ -644,7 +667,9 @@ class FloatingOverlayService : Service() {
         isDirectPassiveRecording = false
         container.recordingEngine.setOnGestureClusterCompleted(null)
         cancelAllActiveHoldTriggers()
+        floatingButtonToggleController.clearAll()
         container.playbackEngine.stopAll()
+        dispatchDirectCancelPlaybackDetached()
         AccessibilityServiceBridge.setTouchscreenMotionCapture(false)
         AccessibilityServiceBridge.registerToolbarInterceptHandler(null, null)
         if (dockState == DockState.DOCK_RECORDING && !isSavingRecording) {
@@ -658,15 +683,15 @@ class FloatingOverlayService : Service() {
         autoHideController.cancelAll()
         liveEchoSessionJob?.cancel()
         liveEchoSessionJob = null
-        stopDirectPassiveCaptureAsync()
-        isDirectPassiveRecording = false
-        container.recordingEngine.setOnGestureClusterCompleted(null)
-        cancelAllActiveHoldTriggers()
 
+        // Cancel in-flight observer & capture-start jobs BEFORE dispatching detached stopCapture()
+        // so teardown cannot cancel the helper stop command.
         dataObserverJob?.cancel()
         dataObserverJob = null
         playbackObserverJob?.cancel()
         playbackObserverJob = null
+        activePlaybacksObserverJob?.cancel()
+        activePlaybacksObserverJob = null
         recTimerJob?.cancel()
         recTimerJob = null
         recStateObserverJob?.cancel()
@@ -677,6 +702,11 @@ class FloatingOverlayService : Service() {
         directStatusObserverJob = null
         directCaptureControlJob?.cancel()
         directCaptureControlJob = null
+
+        stopDirectPassiveCaptureAsync()
+        isDirectPassiveRecording = false
+        container.recordingEngine.setOnGestureClusterCompleted(null)
+        cancelAllActiveHoldTriggers()
 
         touchPadView?.let { safeRemoveView(it) }
         touchPadView = null
@@ -862,16 +892,21 @@ class FloatingOverlayService : Service() {
             onHoldStart = {
                 isDockPlayHoldActive = true
                 syncAutoHideConditions()
+                val dockMacro = activeMacroId?.let { cachedMacrosById[it] } ?: cachedMacros.firstOrNull()
                 startScreenHoldWithOptionalHardwareMonitor(
+                    owner = dockMacro?.let { HardwareHoldOwner.DockPlay(it.id) },
                     buttonBounds = getViewScreenBounds(playBtn),
                     onReadyToPlay = { startDockHoldPlayback(fromScreenTouchHold = true) }
                 )
             },
             onHoldStop = {
                 isDockPlayHoldActive = false
-                stopDirectHoldReleaseMonitor()
-                container.playbackEngine.stopAll()
+                if (!isFloatingButtonHoldActive) {
+                    stopDirectHoldReleaseMonitor()
+                }
+                holdSessionCoordinator.onDockHoldStopped()
                 syncAutoHideConditions()
+                updateButtonHighlights()
             },
             onVisualHoldChanged = { holding ->
                 updateDockPlayHoldVisual(holding)
@@ -2267,8 +2302,33 @@ class FloatingOverlayService : Service() {
             directCaptureControlJob = null
         }
         if (wasStreaming && notifyHelper) {
-            directCaptureControlJob = serviceScope.launch(Dispatchers.IO) {
+            dispatchDirectStopCaptureDetached()
+        }
+    }
+
+    /**
+     * Dispatches `STOP_CAPTURE` to Direct Helper on [AppContainer.applicationScope] with a strict
+     * timeout so helper capture teardown completes cleanly even when [FloatingOverlayService] is
+     * being destroyed and [serviceScope] is cancelled (HIGH-08).
+     */
+    private fun dispatchDirectStopCaptureDetached() {
+        container.applicationScope.launch {
+            withTimeoutOrNull(DIRECT_STOP_CAPTURE_TIMEOUT_MS) {
                 runCatching { container.directCoordinator.directEngine.stopCapture() }
+            }
+        }
+    }
+
+    /**
+     * Dispatches `CANCEL_INJECTION` on [AppContainer.applicationScope] so service shutdown can
+     * never leave pressed synthetic pointers stuck in Direct Helper even after [serviceScope]
+     * is cancelled.
+     */
+    private fun dispatchDirectCancelPlaybackDetached() {
+        if (!container.directCoordinator.engineStatus.value.isActive) return
+        container.applicationScope.launch {
+            withTimeoutOrNull(DIRECT_STOP_CAPTURE_TIMEOUT_MS) {
+                runCatching { container.directCoordinator.directEngine.cancelPlayback(null) }
             }
         }
     }
@@ -2535,18 +2595,30 @@ class FloatingOverlayService : Service() {
                     onHoldStart = {
                         isFloatingButtonHoldActive = true
                         syncAutoHideConditions()
+                        val heldMacroId = floatingButtonViews[config.id]?.config?.macroId
                         startScreenHoldWithOptionalHardwareMonitor(
+                            owner = heldMacroId?.let { HardwareHoldOwner.FloatingButton(config.id, it) },
                             buttonBounds = getViewScreenBounds(btnView),
                             onReadyToPlay = { startFloatingButtonHoldPlayback(config.id) }
                         )
                     },
                     onHoldStop = {
-                        isFloatingButtonHoldActive = false
-                        stopDirectHoldReleaseMonitor()
-                        container.playbackEngine.stopAll()
+                        isFloatingButtonHoldActive = floatingButtonViews.values.any {
+                            it.config.id != config.id && it.touchController.isHoldActive
+                        }
+                        if (!isFloatingButtonHoldActive && !isDockPlayHoldActive) {
+                            stopDirectHoldReleaseMonitor()
+                        }
+                        val macroIdToStop = floatingButtonViews[config.id]?.config?.macroId
+                        holdSessionCoordinator.onFloatingButtonHoldStopped(
+                            buttonId = config.id,
+                            fallbackMacroId = macroIdToStop
+                        )
                         syncAutoHideConditions()
+                        updateButtonHighlights()
                     },
                     onDragStart = {
+                        floatingButtonToggleController.onButtonPressCancelledOrDragged(config.id)
                         dragInitialX = params.x
                         dragInitialY = params.y
                     },
@@ -2577,7 +2649,11 @@ class FloatingOverlayService : Service() {
                             )
                         }
                     },
-                    shouldIgnoreActionCancelWhileHolding = { isDirectHoldMonitorActive }
+                    shouldIgnoreActionCancelWhileHolding = { isDirectHoldMonitorActive },
+                    onPressDown = {
+                        val macroId = floatingButtonViews[config.id]?.config?.macroId
+                        floatingButtonToggleController.onButtonPressDown(config.id, macroId)
+                    }
                 )
 
                 btnView.setOnTouchListener { _, event ->
@@ -2589,7 +2665,10 @@ class FloatingOverlayService : Service() {
                         }
                         MotionEvent.ACTION_MOVE -> touchController.onActionMove(event.rawX, event.rawY)
                         MotionEvent.ACTION_UP -> touchController.onActionUp()
-                        MotionEvent.ACTION_CANCEL -> touchController.onActionCancel()
+                        MotionEvent.ACTION_CANCEL -> {
+                            floatingButtonToggleController.onButtonPressCancelledOrDragged(config.id)
+                            touchController.onActionCancel()
+                        }
                     }
                     true
                 }
@@ -2665,17 +2744,16 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun updateButtonHighlights(state: PlaybackState) {
+    private fun updateButtonHighlights() {
         floatingButtonViews.values.forEach { managed ->
-            val playing = managed.touchController.isHoldActive ||
-                (state is PlaybackState.Playing && managed.config.macroId == state.macroId)
+            val playing = managed.touchController.isHoldActive || isButtonPlaying(managed.config)
             styleMacroButtonView(managed.view, managed.config, isPlaying = playing)
         }
     }
 
     private fun isButtonPlaying(config: FloatingButtonConfig): Boolean {
-        val state = container.playbackEngine.state.value
-        return state is PlaybackState.Playing && config.macroId == state.macroId
+        val macroId = config.macroId ?: return false
+        return container.playbackEngine.isPlayingMacro(macroId)
     }
 
     private fun isFloatingButtonInHoldMode(buttonId: Long): Boolean {
@@ -2692,36 +2770,38 @@ class FloatingOverlayService : Service() {
 
     private fun onFloatingMacroButtonTapped(buttonId: Long) {
         val config = floatingButtonViews[buttonId]?.config ?: return
-        val macroId = config.macroId
-        val macro = macroId?.let { cachedMacrosById[it] }
-        if (macroId == null || macro == null) {
-            Toast.makeText(
-                this,
-                "Assign a saved macro to '${config.label.ifBlank { "button" }}' in MacroX.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        if (container.playbackEngine.isPlayingMacro(macroId)) {
-            container.playbackEngine.stopAll()
-            return
-        }
-
+        val macro = config.macroId?.let { cachedMacrosById[it] }
         val (width, height) = getScreenDimensions()
-        container.playbackEngine.playMacro(
+        val outcome = floatingButtonToggleController.onButtonTapped(
+            buttonId = buttonId,
             macro = macro,
             targetWidth = width,
             targetHeight = height,
             turboZeroGap = currentSettings.turboZeroGapEnabled
         )
+        if (outcome == FloatingButtonTapOutcome.UNASSIGNED) {
+            Toast.makeText(
+                this,
+                "Assign a saved macro to '${config.label.ifBlank { "button" }}' in MacroX.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        updateButtonHighlights()
     }
 
     private fun startFloatingButtonHoldPlayback(buttonId: Long) {
-        val config = floatingButtonViews[buttonId]?.config ?: return
+        val managed = floatingButtonViews[buttonId] ?: return
+        val config = managed.config
         val macroId = config.macroId
         val macro = macroId?.let { cachedMacrosById[it] }
         if (macroId == null || macro == null) {
+            managed.touchController.onExternalCancel()
+            isFloatingButtonHoldActive = floatingButtonViews.values.any { it.touchController.isHoldActive }
+            if (!isFloatingButtonHoldActive && !isDockPlayHoldActive) {
+                stopDirectHoldReleaseMonitor()
+            }
+            syncAutoHideConditions()
+            updateButtonHighlights()
             Toast.makeText(
                 this,
                 "Assign a saved macro to '${config.label.ifBlank { "button" }}' in MacroX.",
@@ -2730,19 +2810,38 @@ class FloatingOverlayService : Service() {
             return
         }
         val (width, height) = getScreenDimensions()
-        container.playbackEngine.playMacro(
+        val started = container.playbackEngine.startMacro(
             macro = macro,
             targetWidth = width,
             targetHeight = height,
+            buttonId = buttonId,
             repeatModeOverride = RepeatMode.HOLD_TO_REPEAT,
             turboZeroGap = currentSettings.turboZeroGapEnabled,
-            fromScreenTouchHold = true
+            fromScreenTouchHold = true,
+            allowConcurrentMacros = true
         )
+        if (started) {
+            holdSessionCoordinator.onFloatingButtonHoldStarted(buttonId, macroId)
+        } else {
+            managed.touchController.onExternalCancel()
+            isFloatingButtonHoldActive = floatingButtonViews.values.any { it.touchController.isHoldActive }
+            if (!isFloatingButtonHoldActive && !isDockPlayHoldActive) {
+                stopDirectHoldReleaseMonitor()
+            }
+            syncAutoHideConditions()
+        }
+        updateButtonHighlights()
     }
 
-    private fun startDockHoldPlayback(fromScreenTouchHold: Boolean) {
+    private fun startDockHoldPlayback(fromScreenTouchHold: Boolean, isVolumeUp: Boolean = false) {
         val macro = activeMacroId?.let { cachedMacrosById[it] } ?: cachedMacros.firstOrNull()
         if (macro == null) {
+            if (!isVolumeUp) {
+                isDockPlayHoldActive = false
+                dockPlayHoldController?.onExternalCancel()
+                if (!isFloatingButtonHoldActive) stopDirectHoldReleaseMonitor()
+                syncAutoHideConditions()
+            }
             Toast.makeText(
                 this,
                 "No saved macro yet — tap ● on the dock to record one.",
@@ -2751,15 +2850,29 @@ class FloatingOverlayService : Service() {
             return
         }
         val (width, height) = getScreenDimensions()
-        container.playbackEngine.playMacro(
+        val started = container.playbackEngine.startMacro(
             macro = macro,
             targetWidth = width,
             targetHeight = height,
             speedOverride = currentSettings.defaultPlaybackSpeed,
             repeatModeOverride = RepeatMode.HOLD_TO_REPEAT,
             turboZeroGap = currentSettings.turboZeroGapEnabled,
-            fromScreenTouchHold = fromScreenTouchHold
+            fromScreenTouchHold = fromScreenTouchHold,
+            allowConcurrentMacros = true
         )
+        if (started) {
+            if (isVolumeUp) {
+                holdSessionCoordinator.onVolumeUpHoldStarted(macro.id)
+            } else {
+                holdSessionCoordinator.onDockHoldStarted(macro.id)
+            }
+        } else if (!isVolumeUp) {
+            isDockPlayHoldActive = false
+            dockPlayHoldController?.onExternalCancel()
+            if (!isFloatingButtonHoldActive) stopDirectHoldReleaseMonitor()
+            syncAutoHideConditions()
+        }
+        updateButtonHighlights()
     }
 
     private fun startVolumeUpHoldPlayback() {
@@ -2775,14 +2888,15 @@ class FloatingOverlayService : Service() {
         }
         isVolumeUpHoldActive = true
         syncAutoHideConditions()
-        startDockHoldPlayback(fromScreenTouchHold = false)
+        startDockHoldPlayback(fromScreenTouchHold = false, isVolumeUp = true)
     }
 
     private fun stopVolumeUpHoldPlayback() {
         if (isVolumeUpHoldActive) {
             isVolumeUpHoldActive = false
-            container.playbackEngine.stopAll()
+            holdSessionCoordinator.onVolumeUpHoldStopped()
             syncAutoHideConditions()
+            updateButtonHighlights()
         }
     }
 
@@ -2819,6 +2933,7 @@ class FloatingOverlayService : Service() {
      * continue repeating smoothly until the physical finger actually lifts off the screen.
      */
     private fun startScreenHoldWithOptionalHardwareMonitor(
+        owner: HardwareHoldOwner?,
         buttonBounds: DockScreenBounds?,
         onReadyToPlay: () -> Unit
     ) {
@@ -2826,6 +2941,11 @@ class FloatingOverlayService : Service() {
         directHoldMonitorJob?.cancel()
         directHoldMonitorJob = null
         isDirectHoldMonitorActive = false
+        if (owner != null) {
+            holdSessionCoordinator.registerHardwareMonitorOwner(seq, owner)
+        } else {
+            holdSessionCoordinator.clearHardwareMonitorOwner()
+        }
 
         val directStatus = container.directCoordinator.engineStatus.value
         val canUseHardwareMonitor = BuildConfig.DIRECT_MODE_ENABLED &&
@@ -2858,7 +2978,7 @@ class FloatingOverlayService : Service() {
                             if (directHoldSessionSeq.get() == seq && tracker.onHardwareFrame(frame)) {
                                 serviceScope.launch {
                                     if (directHoldSessionSeq.get() == seq) {
-                                        stopHoldFromHardwareRelease()
+                                        stopHoldFromHardwareRelease(sessionSeq = seq)
                                     }
                                 }
                             }
@@ -2866,7 +2986,7 @@ class FloatingOverlayService : Service() {
                         onDisconnected = { _ ->
                             serviceScope.launch {
                                 if (directHoldSessionSeq.get() == seq) {
-                                    stopHoldFromHardwareRelease()
+                                    stopHoldFromHardwareRelease(sessionSeq = seq)
                                 }
                             }
                         }
@@ -2876,9 +2996,7 @@ class FloatingOverlayService : Service() {
 
             if (directHoldSessionSeq.get() != seq || !isAnyScreenHoldActive()) {
                 if (started && !isDirectPassiveRecording) {
-                    serviceScope.launch(Dispatchers.IO) {
-                        runCatching { container.directCoordinator.directEngine.stopCapture() }
-                    }
+                    dispatchDirectStopCaptureDetached()
                 }
                 return@launch
             }
@@ -2894,21 +3012,40 @@ class FloatingOverlayService : Service() {
         directHoldMonitorJob = null
         val wasActive = isDirectHoldMonitorActive
         isDirectHoldMonitorActive = false
+        holdSessionCoordinator.clearHardwareMonitorOwner()
         if (wasActive && !isDirectPassiveRecording) {
-            serviceScope.launch(Dispatchers.IO) {
-                runCatching { container.directCoordinator.directEngine.stopCapture() }
-            }
+            dispatchDirectStopCaptureDetached()
         }
     }
 
-    private fun stopHoldFromHardwareRelease() {
-        stopDirectHoldReleaseMonitor()
-        cancelAllActiveHoldTriggers()
-        container.playbackEngine.stopAll()
+    private fun stopHoldFromHardwareRelease(sessionSeq: Long? = null) {
+        directHoldSessionSeq.incrementAndGet()
+        directHoldMonitorJob?.cancel()
+        directHoldMonitorJob = null
+        val wasActive = isDirectHoldMonitorActive
+        isDirectHoldMonitorActive = false
+        if (wasActive && !isDirectPassiveRecording) {
+            dispatchDirectStopCaptureDetached()
+        }
+        holdSessionCoordinator.onHardwareHoldReleased(
+            sessionSeq = sessionSeq,
+            onCancelButtonController = { btnId ->
+                floatingButtonViews[btnId]?.touchController?.onExternalCancel()
+            },
+            onCancelDockController = {
+                isDockPlayHoldActive = false
+                dockPlayHoldController?.onExternalCancel()
+            }
+        )
+        isFloatingButtonHoldActive = floatingButtonViews.values.any { it.touchController.isHoldActive }
+        isDockPlayHoldActive = dockPlayHoldController?.isHoldActive == true
+        syncAutoHideConditions()
+        updateButtonHighlights()
     }
 
     private fun cancelAllActiveHoldTriggers() {
         stopDirectHoldReleaseMonitor()
+        holdSessionCoordinator.clearAllHoldTracking()
         isDockPlayHoldActive = false
         isFloatingButtonHoldActive = false
         isVolumeUpHoldActive = false
@@ -3462,5 +3599,7 @@ class FloatingOverlayService : Service() {
                 context.startService(intent)
             }
         }
+
+        private const val DIRECT_STOP_CAPTURE_TIMEOUT_MS = 1_500L
     }
 }

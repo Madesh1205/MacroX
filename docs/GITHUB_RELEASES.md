@@ -87,9 +87,9 @@ You can generate your keystore, encode `KEYSTORE_BASE64`, and add all 4 GitHub S
      - `KEYSTORE_PASSWORD`: the keystore password you entered in `keytool`.
      - `KEY_ALIAS`: `upload`
      - `KEY_PASSWORD`: the key password you entered in `keytool` (same password if you pressed Enter).
-3. **Trigger a release from your phone (Termux or GitHub tag):**
-   - Push a tag (`git tag -a v1.4.0 -m "MacroX v1.4.0" && git push origin v1.4.0`) after updating `app/build.gradle.kts` (`versionCode` + `versionName`).
-   - Do **not** use "Draft a new release" in GitHub UI to create the tag, because creating an empty release manually first causes `release.yml` to abort to protect against overwriting an existing release.
+3. **Trigger a release automatically:**
+   - Push or merge your changes to `main`. Once **MacroX Android CI** succeeds on `main`, **MacroX Release Pipeline** triggers automatically, computes the next sequential `vX.Y.Z` tag and `versionCode`, builds and signs the APK, generates `macrox-update-manifest.json`, and publishes the GitHub Release without manual tagging.
+   - Do **not** manually create a release or reuse an existing tag in GitHub UI, because `release.yml` aborts rather than overwriting an existing tag or release.
 
 > **Important:** `release.yml` intentionally never generates a fallback keystore. If any signing secret is missing or invalid, or if the certificate matches `CN=Android Debug`, the workflow aborts before publishing.
 
@@ -114,8 +114,9 @@ Whenever a `push` to `main` passes **MacroX Android CI**, `.github/workflows/rel
 4. **Primary Build (`Fresh Build`) & Strict Fallback (`Fallback Build`):**
    - Compiles `:app:assembleRelease` with the resolved `versionCode`/`versionName` and verifies the APK with `apksigner verify` (production certificate SHA-256 match, non-debug) and `aapt2 dump badging` (exact package ID `com.aistudio.gamemacro.kqvnpx`, exact `versionName`, exact `versionCode`, non-debuggable).
    - Fallback (`apk/MacroX-release.apk` or `FALLBACK_APK_FILENAME`) is checked **only** if `:app:assembleRelease` itself fails (never after test, lint, or signing failure), and enforces the **exact** target `versionName`, `versionCode`, and production certificate—so debug, older, or mismatched APKs are always rejected.
-5. **Automatic Stable Release Publication:**
-   - Creates an annotated Git tag `vX.Y.Z` on the exact commit SHA, pushes the tag, and publishes a normal stable GitHub Release **`MacroX vX.Y.Z`** with **`MacroX-vX.Y.Z-release.apk`**, commit changelog since the previous release, and SHA-256 checksum.
+5. **Automatic Stable Release Publication & Update Manifest:**
+   - Runs `.github/scripts/generate_update_manifest.py` to create **`macrox-update-manifest.json`** containing `versionName`, `versionCode`, `packageId`, `apkFileName`, HTTPS `apkDownloadUrl`, `apkSizeBytes`, `sha256`, `releaseNotes`, `releaseDate`, `minSupportedVersionCode`, and `isCritical`.
+   - Creates an annotated Git tag `vX.Y.Z` on the exact commit SHA, pushes the tag, and publishes a normal stable GitHub Release **`MacroX vX.Y.Z`** attaching both **`MacroX-vX.Y.Z-release.apk`** and **`macrox-update-manifest.json`** (see `docs/IN_APP_UPDATES.md` for the in-app updater specification).
 
 ---
 
@@ -137,7 +138,7 @@ No manual tags, manual `workflow_dispatch`, or manual GitHub Release creation is
 1. Open the repository on GitHub and click **Releases** in the right sidebar.
 2. Select the target release (e.g. **MacroX v1.4.0**).
 3. Check the **Build Status** line (`Fresh Build` or `Fallback Build`) in the release notes.
-4. Under **Assets**, download **`MacroX-v1.4.0-release.apk`** and optionally compare its `SHA-256` checksum printed in the release notes.
+4. Under **Assets**, download **`MacroX-vX.Y.Z-release.apk`** (and optionally inspect **`macrox-update-manifest.json`** or compare the `SHA-256` checksum printed in the release notes).
 
 ### GitHub CLI (`gh`)
 ```bash
@@ -178,10 +179,8 @@ gh release download v1.4.0 --pattern "MacroX-v1.4.0-release.apk"
 | `Keystore opened successfully, but alias '...' was not found` | Alias in `.jks` doesn't match `KEY_ALIAS` | Run `keytool -list -v` on your keystore and rename/ensure alias `upload` exists |
 | `KEY_PASSWORD failed to unlock private key alias` | Wrong `KEY_PASSWORD` secret | Update `KEY_PASSWORD` in GitHub Secrets to match the key password of alias `upload` |
 | `KEY_ALIAS is '...', but app/build.gradle.kts signingConfigs.release requires keyAlias 'upload'` | `KEY_ALIAS` secret is not `upload` | Set `KEY_ALIAS=upload` and ensure the keystore contains alias `upload` |
-| `Git tag '...' does not exist in the repository` | Entered an untagged version in `workflow_dispatch` | Create and push the `vX.Y.Z` tag pointing to the target release commit first |
-| `Tag version '...' does not match tagged app/build.gradle.kts versionName` | Pushed tag `vX.Y.Z` before updating `versionName` | Delete the local/remote tag, update `app/build.gradle.kts`, commit, and re-tag |
-| `versionCode (...) must be strictly greater than previous release` | Forgot to increment `versionCode` | Bump `versionCode` in `app/build.gradle.kts`, commit, and re-tag |
-| `GitHub Release '...' already exists` | Re-pushing or manually dispatching an already released tag | Never overwrite published releases; bump version and tag a new release |
+| `Commit ... was already published as release '...'` | Same commit SHA already has a published GitHub Release | Normal duplicate-release protection — push a new commit to `main` for the next release |
+| `Remote Git tag '...' already exists` or `GitHub Release '...' already exists` | Tag or release already exists on origin | Never overwrite published releases; ensure no manually created conflicting tag exists |
 | `Multiple APKs exist in 'apk' ... Refusing to guess` | `apk/` has multiple `.apk` files and `apk/MacroX-release.apk` (or `FALLBACK_APK_FILENAME`) is missing | Commit the intended signed release APK at `apk/MacroX-release.apk` (or set `FALLBACK_APK_FILENAME`) in the tagged commit |
 | `Only '...' exists in 'apk', which is a debug/unsigned APK` | Only a debug APK (e.g. `MacroX-v1.3.5-debug.apk`) exists in `apk/` when primary build failed | Commit a genuinely signed release APK at `apk/MacroX-release.apk` in the tagged commit, or resolve the primary build failure shown in `primary-build.log` |
 | `signing certificate SHA-256 ... does not match` | Fallback APK in `apk/` was signed with a different/wrong key | Re-sign or rebuild the fallback APK with the exact production `KEYSTORE_BASE64` key |

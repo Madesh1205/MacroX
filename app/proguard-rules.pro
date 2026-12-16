@@ -38,5 +38,11 @@
 -keep class moe.shizuku.server.** { *; }
 -dontwarn moe.shizuku.server.**
 
+# 6. In-App Update WorkManager Worker & Manifest models
+-keep class com.example.update.ApkDownloadWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class com.example.update.UpdateManifest { *; }
+
 # Preserve source file & line numbers for crash diagnostics
 -keepattributes SourceFile,LineNumberTable

@@ -1,15 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- Strictly for local 127.0.0.1 Direct Helper loopback IPC and Android 11+ Wi-Fi ADB mDNS discovery -->
+    <!-- Used for local 127.0.0.1 Direct Helper loopback IPC, Android 11+ Wi-Fi ADB mDNS discovery,
+         and optional anonymous GitHub Releases in-app update checks / APK downloads -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!--
+        GitHub Direct Distribution In-App Updates (GITHUB_DIRECT channel only):
+        Allows MacroX to launch the standard Android PackageInstaller with a verified,
+        signature-checked APK downloaded from official Madesh1205/MacroX GitHub Releases.
+        NOTE: For any future Google Play Store edition, switch UPDATE_DISTRIBUTION_CHANNEL to
+        GOOGLE_PLAY (Play In-App Updates API) and remove REQUEST_INSTALL_PACKAGES.
+    -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
@@ -78,11 +86,14 @@
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <!--
-            Security Boundary (M4): Exported intentionally so MacroX's own ADB shell (UID 2000)
-            Direct Helper can deliver its loopback session token via kernel Binder without CLI
-            or file exposure. DirectBinderProvider.call() strictly validates Binder.getCallingUid()
-            (allowing ONLY UID 2000 shell, UID 0 root, or MacroX's own UID) and throws
-            SecurityException for all other callers; all CRUD methods return null/0.
+            Security Boundary (M4 / HIGH-07): Exported intentionally so MacroX's own ADB shell
+            (UID 2000) or root (UID 0) Direct Helper can deliver its loopback session token via
+            kernel Binder without CLI or file exposure. Protected at two layers:
+            1. Manifest android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"
+               (signature|privileged; held by com.android.shell UID 2000 & root UID 0 on Android
+               10-16, unreachable by third-party apps; identical to ShizukuProvider).
+            2. Runtime Binder.getCallingUid() / callingPid enforcement + strict Bundle validation
+               inside DirectBinderProvider across call/query/insert/update/delete/getType.
         -->
         <provider
             android:name=".direct.DirectBinderProvider"
@@ -90,11 +101,27 @@
             android:enabled="true"
             android:exported="true"
             android:multiprocess="false"
-            tools:ignore="ExportedContentProvider" />
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <service
+            android:name=".direct.activation.WirelessPairingService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
 
         <receiver
             android:name=".direct.activation.WirelessPairingActionReceiver"
             android:exported="false" />
+
+        <!-- Confined FileProvider for handing verified update APKs to the Android PackageInstaller -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_file_paths" />
+        </provider>
 
     </application>
 

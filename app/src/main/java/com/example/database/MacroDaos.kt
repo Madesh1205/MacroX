@@ -28,6 +28,9 @@ interface MacroDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMacro(macro: MacroEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMacros(macros: List<MacroEntity>): List<Long>
+
     @Update
     suspend fun updateMacro(macro: MacroEntity)
 

@@ -34,6 +34,8 @@ android {
     } ?: baseVersionCode
     versionName = overrideVersionName?.trim()?.takeIf { it.isNotEmpty() } ?: baseVersionName
     buildConfigField("boolean", "DIRECT_MODE_ENABLED", "true")
+    buildConfigField("String", "UPDATE_DISTRIBUTION_CHANNEL", "\"GITHUB_DIRECT\"")
+    buildConfigField("String", "GITHUB_UPDATE_REPO", "\"Madesh1205/MacroX\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -106,6 +108,10 @@ secrets {
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
 
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
 // Some unused dependencies are commented out below instead of being removed.
@@ -151,14 +157,16 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   // implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
+  implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.shizuku.api)
   implementation(libs.shizuku.provider)
-  // implementation(libs.okhttp)
+  implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
+  testImplementation(libs.androidx.work.testing)
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)

@@ -5,22 +5,19 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.RemoteInput
 import com.example.GameMacroApplication
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 
 /**
- * Handles inline 6-digit pairing code submissions (`RemoteInput`) and dismissal actions from
- * [WirelessPairingNotificationManager] while the user remains inside Android's Developer Options.
+ * Lightweight receiver for inline 6-digit pairing code submissions (`RemoteInput`) and dismissal
+ * actions from [WirelessPairingNotificationManager].
+ *
+ * Security & Lifecycle (HIGH-03): Never calls `goAsync()` or performs blocking network/TLS/ADB
+ * work inside `onReceive()`. Immediately delegates long-running pairing to
+ * [WirelessPairingService] and returns to the system within milliseconds.
  */
 class WirelessPairingActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        val app = context.applicationContext as? GameMacroApplication ?: return
-        if (!app.isContainerInitialized) return
-        val coordinator = app.container.directCoordinator
 
         when (action) {
             ACTION_SUBMIT_PAIRING_CODE -> {
@@ -30,21 +27,17 @@ class WirelessPairingActionReceiver : BroadcastReceiver() {
                     ?.trim()
                     .orEmpty()
 
-                val pendingResult = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    try {
-                        coordinator.pairWirelessAndActivate(
-                            pairingCode = code,
-                            updateNotification = true
-                        )
-                    } finally {
-                        pendingResult.finish()
-                    }
-                }
+                WirelessPairingService.enqueuePairing(context, code)
             }
 
             ACTION_DISMISS_PAIRING -> {
-                coordinator.dismissWirelessPairingNotification()
+                WirelessPairingService.cancelPairing(context)
+                val app = context.applicationContext as? GameMacroApplication
+                if (app != null && app.isContainerInitialized) {
+                    app.container.directCoordinator.dismissWirelessPairingNotification()
+                } else {
+                    WirelessPairingNotificationManager(context).dismiss()
+                }
             }
         }
     }

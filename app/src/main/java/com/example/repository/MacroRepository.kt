@@ -1,5 +1,7 @@
 package com.example.repository
 
+import androidx.room.withTransaction
+import com.example.database.AppDatabase
 import com.example.database.FloatingButtonDao
 import com.example.database.FloatingButtonEntity
 import com.example.database.MacroDao
@@ -12,7 +14,8 @@ import kotlinx.coroutines.flow.map
 
 class MacroRepository(
     private val macroDao: MacroDao,
-    private val floatingButtonDao: FloatingButtonDao
+    private val floatingButtonDao: FloatingButtonDao,
+    private val database: AppDatabase? = null
 ) {
     val allMacros: Flow<List<MacroData>> = macroDao.observeAllMacros().map { list ->
         list.map { it.toDomain() }
@@ -72,8 +75,15 @@ class MacroRepository(
     }
 
     suspend fun deleteMacro(id: Long) {
-        floatingButtonDao.clearMacroAssignment(id)
-        macroDao.deleteMacroById(id)
+        val op: suspend () -> Unit = {
+            floatingButtonDao.clearMacroAssignment(id)
+            macroDao.deleteMacroById(id)
+        }
+        if (database != null) {
+            database.withTransaction { op() }
+        } else {
+            op()
+        }
     }
 
     suspend fun markPlayed(id: Long) {
@@ -94,16 +104,21 @@ class MacroRepository(
         val parsed = MacroJsonSerializer.importMacrosFromJson(json)
         return parsed.map { list ->
             val now = System.currentTimeMillis()
-            list.forEachIndexed { index, macro ->
-                macroDao.insertMacro(
-                    MacroEntity.fromDomain(
-                        macro.copy(
-                            id = 0L,
-                            createdAt = now + index,
-                            updatedAt = now + index
-                        )
+            val entities = list.mapIndexed { index, macro ->
+                MacroEntity.fromDomain(
+                    macro.copy(
+                        id = 0L,
+                        createdAt = now + index,
+                        updatedAt = now + index
                     )
                 )
+            }
+            if (database != null) {
+                database.withTransaction {
+                    macroDao.insertMacros(entities)
+                }
+            } else {
+                entities.forEach { macroDao.insertMacro(it) }
             }
             list.size
         }

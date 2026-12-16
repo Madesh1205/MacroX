@@ -1,6 +1,7 @@
 package com.example.database
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.model.FloatingButtonConfig
 import com.example.model.MacroData
@@ -58,7 +59,10 @@ data class MacroEntity(
     }
 }
 
-@Entity(tableName = "floating_buttons")
+@Entity(
+    tableName = "floating_buttons",
+    indices = [Index(value = ["macroId"])]
+)
 data class FloatingButtonEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val macroId: Long?,

@@ -1,13 +1,12 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Android 10-11 (API 29-30) Auto Backup rules.
+   Preserves user-authored macros (Room database) and non-sensitive settings (DataStore),
+   while explicitly excluding legacy ADB RSA private keys (files/adb) and SharedPreferences.
+   Active ADB credentials also live in Context.noBackupFilesDir (OS-excluded on all APIs).
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="database" path="." />
+    <include domain="file" path="." />
+    <exclude domain="file" path="adb" />
 </full-backup-content>

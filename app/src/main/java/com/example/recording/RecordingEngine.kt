@@ -9,6 +9,7 @@ import com.example.model.GestureType
 import com.example.model.MacroData
 import com.example.model.RecordingMode
 import com.example.model.TouchPoint
+import com.example.playback.GesturePointBudget
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -257,6 +258,18 @@ class RecordingEngine(
                 MotionEvent.ACTION_DOWN,
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (actionIndex !in 0 until pointerCount) return
+                    // Update any other already-active pointers reported in this multi-touch frame
+                    for (p in 0 until pointerCount) {
+                        if (p == actionIndex) continue
+                        val existingId = event.getPointerId(p)
+                        val existingBuilder = activeStrokesByPointerId[existingId] ?: continue
+                        appendMovePointLocked(
+                            existingBuilder,
+                            extractDisplayX(event, p),
+                            extractDisplayY(event, p),
+                            eventTime
+                        )
+                    }
                     val pointerId = event.getPointerId(actionIndex)
                     val x = extractDisplayX(event, actionIndex)
                     val y = extractDisplayY(event, actionIndex)
@@ -287,6 +300,17 @@ class RecordingEngine(
                 MotionEvent.ACTION_POINTER_UP,
                 MotionEvent.ACTION_UP -> {
                     if (actionIndex !in 0 until pointerCount) return
+                    for (p in 0 until pointerCount) {
+                        if (p == actionIndex) continue
+                        val existingId = event.getPointerId(p)
+                        val existingBuilder = activeStrokesByPointerId[existingId] ?: continue
+                        appendMovePointLocked(
+                            existingBuilder,
+                            extractDisplayX(event, p),
+                            extractDisplayY(event, p),
+                            eventTime
+                        )
+                    }
                     val pointerId = event.getPointerId(actionIndex)
                     val x = extractDisplayX(event, actionIndex)
                     val y = extractDisplayY(event, actionIndex)
@@ -337,6 +361,13 @@ class RecordingEngine(
                 MotionEvent.ACTION_DOWN,
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     val sample = pointers.getOrNull(actionIndex) ?: return
+                    pointers.forEachIndexed { idx, other ->
+                        if (idx != actionIndex) {
+                            activeStrokesByPointerId[other.pointerId]?.let { existingBuilder ->
+                                appendMovePointLocked(existingBuilder, other.rawX, other.rawY, eventTimeMs)
+                            }
+                        }
+                    }
                     handlePointerDownLocked(sample.pointerId, sample.rawX, sample.rawY, eventTimeMs)
                 }
 
@@ -350,6 +381,13 @@ class RecordingEngine(
                 MotionEvent.ACTION_POINTER_UP,
                 MotionEvent.ACTION_UP -> {
                     val sample = pointers.getOrNull(actionIndex) ?: return
+                    pointers.forEachIndexed { idx, other ->
+                        if (idx != actionIndex) {
+                            activeStrokesByPointerId[other.pointerId]?.let { existingBuilder ->
+                                appendMovePointLocked(existingBuilder, other.rawX, other.rawY, eventTimeMs)
+                            }
+                        }
+                    }
                     finishStrokeLocked(sample.pointerId, sample.rawX, sample.rawY, eventTimeMs)
                 }
 
@@ -556,7 +594,7 @@ class RecordingEngine(
     }
 
     private fun beginStrokeLocked(pointerId: Int, rawX: Float, rawY: Float, eventTime: Long) {
-        val trackIndex = allocateTrackIndexLocked(pointerId)
+        val trackIndex = allocateTrackIndexLocked(pointerId) ?: return
         val macroStart = (eventTime - sessionStartRealtimeMs - accumulatedPausedMs).coerceAtLeast(0L)
         val builder = ActiveStrokeBuilder(
             fingerTrackIndex = trackIndex,
@@ -582,6 +620,16 @@ class RecordingEngine(
             if (dist < MIN_POINT_DISTANCE_PX && dt < MIN_POINT_INTERVAL_MS) return
         }
         builder.points.add(TouchPoint(rawX, rawY, relTime))
+        // HIGH-05: Keep active stroke buffers bounded during arbitrarily long drags so memory
+        // stays predictable and finalization stays aligned with Direct Mode's 512-point limit.
+        if (builder.points.size >= GesturePointBudget.MAX_LIVE_STROKE_BUFFER_POINTS) {
+            val compacted = GesturePointBudget.simplifyStrokePoints(
+                points = builder.points,
+                maxPoints = GesturePointBudget.MAX_POINTS_PER_STROKE
+            )
+            builder.points.clear()
+            builder.points.addAll(compacted)
+        }
     }
 
     private fun finishStrokeLocked(pointerId: Int, rawX: Float, rawY: Float, eventTime: Long) {
@@ -589,17 +637,24 @@ class RecordingEngine(
         pointerIdToTrackIndex.remove(pointerId)
         val duration = (eventTime - builder.startElapsedRealtimeMs).coerceAtLeast(MIN_STROKE_DURATION_MS)
         val last = builder.points.lastOrNull()
-        if (last == null || hypot((rawX - last.x).toDouble(), (rawY - last.y).toDouble()) > 1.5) {
+        val movedAtRelease = last == null || hypot((rawX - last.x).toDouble(), (rawY - last.y).toDouble()) > 1.5
+        val heldAfterSwipe = builder.points.size > 1 && last != null &&
+            duration > last.relativeTimeMs + MIN_POINT_INTERVAL_MS
+        if (movedAtRelease || heldAfterSwipe) {
             builder.points.add(TouchPoint(rawX, rawY, duration))
         }
 
-        val type = classifyGesture(builder.points, duration)
+        val boundedPoints = GesturePointBudget.simplifyStrokePoints(
+            points = builder.points,
+            maxPoints = GesturePointBudget.MAX_POINTS_PER_STROKE
+        )
+        val type = classifyGesture(boundedPoints, duration)
         val finalizedStroke = GestureStroke(
             id = UUID.randomUUID().toString(),
             fingerId = builder.fingerTrackIndex,
             startTimeMs = builder.macroStartTimeMs,
             durationMs = duration,
-            points = builder.points.toList(),
+            points = boundedPoints,
             gestureType = type
         )
         // Store original gesture FIRST before any Live Touch Echo dispatch is attempted
@@ -621,15 +676,17 @@ class RecordingEngine(
         }
     }
 
-    private fun allocateTrackIndexLocked(pointerId: Int): Int {
+    private fun allocateTrackIndexLocked(pointerId: Int): Int? {
         pointerIdToTrackIndex[pointerId]?.let { return it }
         val used = pointerIdToTrackIndex.values.toSet()
-        var candidate = 0
-        while (candidate in used && candidate < 9) {
-            candidate++
+        for (candidate in 0 until MAX_CONCURRENT_POINTER_TRACKS) {
+            if (candidate !in used) {
+                pointerIdToTrackIndex[pointerId] = candidate
+                return candidate
+            }
         }
-        pointerIdToTrackIndex[pointerId] = candidate
-        return candidate
+        safeLogWarn("Ignoring pointerId=$pointerId because all $MAX_CONCURRENT_POINTER_TRACKS concurrent tracks are active.")
+        return null
     }
 
     private fun currentElapsedMsLocked(now: Long): Long {
@@ -672,8 +729,13 @@ class RecordingEngine(
         runCatching { Log.i(TAG, msg) }
     }
 
+    private fun safeLogWarn(msg: String) {
+        runCatching { Log.w(TAG, msg) }
+    }
+
     companion object {
         private const val TAG = "RecordingEngine"
+        const val MAX_CONCURRENT_POINTER_TRACKS = 10
         private const val MIN_POINT_DISTANCE_PX = 8.0
         private const val MIN_POINT_INTERVAL_MS = 20L
         private const val MIN_STROKE_DURATION_MS = 20L

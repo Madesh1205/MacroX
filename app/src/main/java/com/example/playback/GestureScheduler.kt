@@ -82,13 +82,15 @@ object GestureScheduler {
         targetHeight: Int = macro.recordedHeight,
         maxSimultaneousStrokes: Int = DEFAULT_MAX_SIMULTANEOUS_STROKES,
         maxGestureDurationMs: Long = DEFAULT_MAX_GESTURE_DURATION_MS,
-        turboZeroGap: Boolean = false
+        turboZeroGap: Boolean = false,
+        maxBatchStrokes: Int = maxSimultaneousStrokes
     ): PlaybackPlanResult {
         if (macro.strokes.isEmpty()) {
             return PlaybackPlanResult.Invalid("Macro '${macro.name}' contains no gestures to replay.")
         }
 
         val safeMaxStrokes = maxSimultaneousStrokes.coerceAtLeast(1)
+        val safeMaxBatchStrokes = maxBatchStrokes.coerceAtLeast(safeMaxStrokes)
         val safeMaxDuration = maxGestureDurationMs.coerceAtLeast(1L)
         val clampedSpeed = speedMultiplier.coerceIn(MIN_SPEED, MAX_SPEED)
         val minDurationFloor = if (turboZeroGap) TURBO_MIN_STROKE_DURATION_MS else MIN_STROKE_DURATION_MS
@@ -209,7 +211,7 @@ object GestureScheduler {
                 } else if (turboZeroGap) {
                     // Turbo Zero-Gap sequential batching: only merge if ALL Android & safety constraints hold.
                     val gapSinceClusterEnd = next.absoluteStartMs - clusterEndMs
-                    if (cluster.size >= safeMaxStrokes || gapSinceClusterEnd > TURBO_BATCH_WINDOW_MS) {
+                    if (cluster.size >= safeMaxBatchStrokes || gapSinceClusterEnd > TURBO_BATCH_WINDOW_MS) {
                         break
                     }
 
@@ -244,16 +246,16 @@ object GestureScheduler {
                 }
             }
 
-            // Validate Android's simultaneous stroke count limit within this cluster
-            if (cluster.size > safeMaxStrokes) {
-                val peakConcurrency = computeMaxSimultaneousPointers(cluster)
-                if (peakConcurrency > safeMaxStrokes) {
-                    return PlaybackPlanResult.Invalid(
-                        "Macro uses $peakConcurrency simultaneous touches, exceeding this device's Android limit of $safeMaxStrokes strokes."
-                    )
-                }
+            // Validate simultaneous pointer concurrency and per-batch stroke count limits
+            val peakConcurrency = computeMaxSimultaneousPointers(cluster)
+            if (peakConcurrency > safeMaxStrokes) {
                 return PlaybackPlanResult.Invalid(
-                    "Overlapping gesture cluster contains ${cluster.size} strokes, exceeding this device's GestureDescription limit ($safeMaxStrokes). Add a short gap between sequential gestures in the Editor."
+                    "Macro uses $peakConcurrency simultaneous touches, exceeding this device's Android limit of $safeMaxStrokes strokes."
+                )
+            }
+            if (cluster.size > safeMaxBatchStrokes) {
+                return PlaybackPlanResult.Invalid(
+                    "Overlapping gesture cluster contains ${cluster.size} strokes, exceeding this channel's batch limit ($safeMaxBatchStrokes). Add a short gap between sequential gestures in the Editor."
                 )
             }
 

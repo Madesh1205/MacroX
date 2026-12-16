@@ -9,6 +9,7 @@ import android.view.MotionEvent
 import com.example.direct.DirectPointerPoint
 import com.example.direct.protocol.DirectInjectPoint
 import com.example.direct.protocol.DirectInjectStroke
+import com.example.direct.protocol.DirectIpcProtocol
 import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -198,6 +199,9 @@ class DirectTouchInjector(
     private val batchLock = ReentrantLock(true)
     private val pointerLock = Any()
     private val cancelRequested = AtomicBoolean(false)
+    private val globalCancelGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val cancelledPrefixes = ArrayDeque<String>()
+    private var activeGestureId: String = ""
     private val activePointers = LinkedHashMap<Int, DirectPointerPoint>()
     private var currentDownTimeMs: Long = 0L
 
@@ -210,7 +214,10 @@ class DirectTouchInjector(
     val activePointerCount: Int
         get() = synchronized(pointerLock) { activePointers.size }
 
-    fun injectBatch(strokes: List<DirectInjectStroke>): DirectInjectResult {
+    fun injectBatch(
+        strokes: List<DirectInjectStroke>,
+        gestureId: String = ""
+    ): DirectInjectResult {
         if (!sink.isAvailable) {
             return DirectInjectResult.Failed(
                 reason = "Direct InputManager backend unavailable (${sink.diagnosticNote}).",
@@ -220,29 +227,70 @@ class DirectTouchInjector(
         if (strokes.isEmpty()) {
             return DirectInjectResult.Completed
         }
+        DirectIpcProtocol.validateInjectStrokes(strokes)?.let { rejected ->
+            return DirectInjectResult.Failed(
+                reason = "${rejected.code}: ${rejected.reason}",
+                dispatchedAnyPointer = false
+            )
+        }
+        val enqueueGen = globalCancelGen.get()
+        if (gestureId.isNotBlank() && isGestureCancelledLocked(gestureId)) {
+            return DirectInjectResult.Cancelled(dispatchedAnyPointer = false)
+        }
 
         return batchLock.withLock {
-            injectBatchSerialized(strokes)
+            injectBatchSerialized(strokes, gestureId, enqueueGen)
         }
     }
 
-    private fun injectBatchSerialized(strokes: List<DirectInjectStroke>): DirectInjectResult {
-        cancelRequested.set(false)
-        var dispatchedAnyPointer = false
+    private fun injectBatchSerialized(
+        strokes: List<DirectInjectStroke>,
+        gestureId: String,
+        enqueueGen: Long
+    ): DirectInjectResult {
+        if (globalCancelGen.get() != enqueueGen || (gestureId.isNotBlank() && isGestureCancelledLocked(gestureId))) {
+            return DirectInjectResult.Cancelled(dispatchedAnyPointer = false)
+        }
+        synchronized(pointerLock) {
+            if (globalCancelGen.get() != enqueueGen || (gestureId.isNotBlank() && isGestureCancelledLocked(gestureId))) {
+                return DirectInjectResult.Cancelled(dispatchedAnyPointer = false)
+            }
+            activeGestureId = gestureId
+            cancelRequested.set(false)
+        }
 
-        val sortedStrokes = strokes.sortedBy { it.relativeStartTimeMs }
+        var dispatchedAnyPointer = false
+        val sortedStrokes = strokes.sortedWith(
+            compareBy<DirectInjectStroke> { it.relativeStartTimeMs }.thenBy { it.fingerId }
+        )
         val timelineOffsets = sortedSetOf<Long>()
         for (s in sortedStrokes) {
             val start = s.relativeStartTimeMs.coerceAtLeast(0L)
-            val end = start + s.durationMs.coerceAtLeast(1L)
+            val dur = s.durationMs.coerceAtLeast(1L)
+            val end = start + dur
             timelineOffsets.add(start)
             timelineOffsets.add(end)
-            if (s.points.size > 1 && s.durationMs > frameStepMs) {
-                val steps = ceil(s.durationMs.toDouble() / frameStepMs.toDouble()).toInt().coerceAtMost(240)
-                for (step in 1 until steps) {
-                    val t = start + ((s.durationMs * step) / steps)
-                    if (t in (start + 1) until end) {
-                        timelineOffsets.add(t)
+            if (s.points.size > 1) {
+                // Include exact recorded inflection timestamps so fast multi-point swipes preserve timing
+                val lastRel = s.points.last().relativeTimeMs
+                if (lastRel > 0L) {
+                    val pointStep = maxOf(1, s.points.size / 64)
+                    var i = 1
+                    while (i < s.points.lastIndex) {
+                        val t = start + ((s.points[i].relativeTimeMs * dur) / lastRel)
+                        if (t in (start + 1) until end) {
+                            timelineOffsets.add(t)
+                        }
+                        i += pointStep
+                    }
+                }
+                if (dur > frameStepMs) {
+                    val steps = ceil(dur.toDouble() / frameStepMs.toDouble()).toInt().coerceAtMost(240)
+                    for (step in 1 until steps) {
+                        val t = start + ((dur * step) / steps)
+                        if (t in (start + 1) until end) {
+                            timelineOffsets.add(t)
+                        }
                     }
                 }
             }
@@ -254,7 +302,7 @@ class DirectTouchInjector(
 
         try {
             for (offsetMs in timelineOffsets) {
-                if (cancelRequested.get()) {
+                if (isBatchCancelled(gestureId, enqueueGen)) {
                     releaseAllActivePointersLocked(cancel = true)
                     return DirectInjectResult.Cancelled(dispatchedAnyPointer = dispatchedAnyPointer)
                 }
@@ -262,7 +310,7 @@ class DirectTouchInjector(
                 val targetClock = batchStartClock + offsetMs
                 val waitMs = targetClock - clockMs()
                 if (waitMs > 0L) {
-                    if (!sleepInterruptibly(waitMs)) {
+                    if (!sleepInterruptibly(waitMs, gestureId, enqueueGen)) {
                         releaseAllActivePointersLocked(cancel = true)
                         return DirectInjectResult.Cancelled(dispatchedAnyPointer = dispatchedAnyPointer)
                     }
@@ -270,30 +318,8 @@ class DirectTouchInjector(
 
                 val now = maxOf(clockMs(), batchStartClock + offsetMs)
 
-                // 1. Handle pointer DOWN events due at this offset
-                for ((idx, stroke) in sortedStrokes.withIndex()) {
-                    if (idx !in startedIndices && offsetMs >= stroke.relativeStartTimeMs) {
-                        startedIndices.add(idx)
-                        val pt = interpolatePoint(stroke.points, 0L, stroke.durationMs)
-                        val ok = emitPointerDown(stroke.fingerId, pt.first, pt.second, now)
-                        if (!ok) {
-                            // Remove the failed pointer before releasing previously active pointers
-                            synchronized(pointerLock) {
-                                activePointers.remove(stroke.fingerId)
-                            }
-                            if (dispatchedAnyPointer) {
-                                releaseAllActivePointersLocked(cancel = true)
-                            }
-                            return DirectInjectResult.Failed(
-                                reason = "InputManager rejected ACTION_DOWN (check INJECT_EVENTS permission or OEM security toggle).",
-                                dispatchedAnyPointer = dispatchedAnyPointer
-                            )
-                        }
-                        dispatchedAnyPointer = true
-                    }
-                }
-
-                // 2. Handle pointer MOVE updates for all currently active strokes
+                // 1. Handle pointer MOVE updates for all currently active strokes so swipes reach
+                //    exact waypoints (including their final point) before any pointer lifts.
                 var anyMoved = false
                 synchronized(pointerLock) {
                     for ((idx, stroke) in sortedStrokes.withIndex()) {
@@ -319,7 +345,8 @@ class DirectTouchInjector(
                     }
                 }
 
-                // 3. Handle pointer UP events due at this offset
+                // 2. Handle pointer UP events due at this offset BEFORE starting new strokes so
+                //    same-finger sequential strokes lift cleanly without pointer ID collision.
                 for ((idx, stroke) in sortedStrokes.withIndex()) {
                     val endOffset = stroke.relativeStartTimeMs + stroke.durationMs.coerceAtLeast(1L)
                     if (idx in startedIndices && idx !in finishedIndices && offsetMs >= endOffset) {
@@ -335,13 +362,45 @@ class DirectTouchInjector(
                         }
                     }
                 }
+
+                // 3. Handle pointer DOWN events due at this offset
+                for ((idx, stroke) in sortedStrokes.withIndex()) {
+                    if (idx !in startedIndices && offsetMs >= stroke.relativeStartTimeMs) {
+                        startedIndices.add(idx)
+                        val pt = interpolatePoint(stroke.points, 0L, stroke.durationMs)
+                        val insertedNewPointer: Boolean
+                        synchronized(pointerLock) {
+                            insertedNewPointer = !activePointers.containsKey(stroke.fingerId)
+                        }
+                        val ok = emitPointerDown(stroke.fingerId, pt.first, pt.second, now)
+                        if (!ok) {
+                            if (insertedNewPointer) {
+                                synchronized(pointerLock) {
+                                    activePointers.remove(stroke.fingerId)
+                                }
+                            }
+                            if (dispatchedAnyPointer) {
+                                releaseAllActivePointersLocked(cancel = true)
+                            }
+                            return DirectInjectResult.Failed(
+                                reason = if (!insertedNewPointer) {
+                                    "Pointer lifecycle violation: fingerId=${stroke.fingerId} is already active on ACTION_DOWN."
+                                } else {
+                                    "InputManager rejected ACTION_DOWN (check INJECT_EVENTS permission or OEM security toggle)."
+                                },
+                                dispatchedAnyPointer = dispatchedAnyPointer
+                            )
+                        }
+                        dispatchedAnyPointer = true
+                    }
+                }
             }
 
             // Guarantee zero leaked pointers at batch end
             if (activePointerCount > 0) {
                 releaseAllActivePointersLocked(cancel = false)
             }
-            return if (cancelRequested.get()) {
+            return if (isBatchCancelled(gestureId, enqueueGen)) {
                 DirectInjectResult.Cancelled(dispatchedAnyPointer = dispatchedAnyPointer)
             } else {
                 DirectInjectResult.Completed
@@ -355,6 +414,38 @@ class DirectTouchInjector(
                 reason = e.message ?: "Direct touch injection threw exception.",
                 dispatchedAnyPointer = dispatchedAnyPointer
             )
+        } finally {
+            synchronized(pointerLock) {
+                if (activeGestureId == gestureId) {
+                    activeGestureId = ""
+                }
+            }
+        }
+    }
+
+    /**
+     * Cancels ONLY the gesture matching [gestureIdOrPrefix] (exact match or session prefix)
+     * without interrupting unrelated independent macro playbacks. If the matching gesture is
+     * currently active, its pointers are released immediately via ACTION_CANCEL; if it is
+     * queued waiting for [batchLock], it is skipped cleanly upon entry.
+     */
+    fun cancelGesture(gestureIdOrPrefix: String) {
+        val target = gestureIdOrPrefix.trim()
+        if (target.isEmpty()) {
+            cancelAndReleaseAllPointers()
+            return
+        }
+        synchronized(pointerLock) {
+            if (!cancelledPrefixes.contains(target)) {
+                if (cancelledPrefixes.size >= MAX_CANCELLED_PREFIX_HISTORY) {
+                    cancelledPrefixes.removeFirst()
+                }
+                cancelledPrefixes.addLast(target)
+            }
+            if (activeGestureId.isNotEmpty() && matchesTarget(activeGestureId, target)) {
+                cancelRequested.set(true)
+                releaseAllActivePointersLocked(cancel = true)
+            }
         }
     }
 
@@ -363,27 +454,49 @@ class DirectTouchInjector(
      * injected pointers via ACTION_CANCEL so touches never remain stuck.
      */
     fun cancelAndReleaseAllPointers() {
+        globalCancelGen.incrementAndGet()
         cancelRequested.set(true)
-        releaseAllActivePointersLocked(cancel = true)
+        synchronized(pointerLock) {
+            cancelledPrefixes.clear()
+            releaseAllActivePointersLocked(cancel = true)
+        }
     }
 
-    private fun sleepInterruptibly(totalWaitMs: Long): Boolean {
+    private fun isBatchCancelled(gestureId: String, enqueueGen: Long): Boolean {
+        if (cancelRequested.get() || globalCancelGen.get() != enqueueGen) return true
+        return gestureId.isNotBlank() && isGestureCancelledLocked(gestureId)
+    }
+
+    private fun isGestureCancelledLocked(gestureId: String): Boolean = synchronized(pointerLock) {
+        cancelledPrefixes.any { prefix -> matchesTarget(gestureId, prefix) }
+    }
+
+    private fun matchesTarget(gestureId: String, target: String): Boolean {
+        return gestureId == target || gestureId.startsWith(target)
+    }
+
+    private fun sleepInterruptibly(totalWaitMs: Long, gestureId: String, enqueueGen: Long): Boolean {
         var remaining = totalWaitMs
         while (remaining > 0L) {
-            if (cancelRequested.get()) return false
+            if (isBatchCancelled(gestureId, enqueueGen)) return false
             val slice = minOf(remaining, 10L)
             sleepMs(slice)
             remaining -= slice
         }
-        return !cancelRequested.get()
+        return !isBatchCancelled(gestureId, enqueueGen)
     }
 
     private fun emitPointerDown(pointerId: Int, x: Float, y: Float, eventTimeMs: Long): Boolean {
+        if (pointerId !in 0 until DirectIpcProtocol.MAX_SIMULTANEOUS_POINTERS || !x.isFinite() || !y.isFinite()) {
+            return false
+        }
         val snapshot: List<DirectPointerPoint>
         val action: Int
         val actionIdx: Int
         val downTime: Long
         synchronized(pointerLock) {
+            if (activePointers.containsKey(pointerId)) return false
+            if (activePointers.size >= DirectIpcProtocol.MAX_SIMULTANEOUS_POINTERS) return false
             val isFirst = activePointers.isEmpty()
             if (isFirst) {
                 currentDownTimeMs = eventTimeMs
@@ -409,18 +522,22 @@ class DirectTouchInjector(
     }
 
     private fun emitPointerUp(pointerId: Int, x: Float, y: Float, eventTimeMs: Long): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
         val snapshot: List<DirectPointerPoint>
         val action: Int
         val actionIdx: Int
         val downTime: Long
         synchronized(pointerLock) {
-            if (!activePointers.containsKey(pointerId)) return true
+            if (!activePointers.containsKey(pointerId)) return false
             activePointers[pointerId] = DirectPointerPoint(pointerId, x, y)
             snapshot = activePointers.values.toList()
             actionIdx = snapshot.indexOfFirst { it.pointerId == pointerId }.coerceAtLeast(0)
             action = if (snapshot.size <= 1) MotionEvent.ACTION_UP else MotionEvent.ACTION_POINTER_UP
             downTime = currentDownTimeMs
             activePointers.remove(pointerId)
+            if (activePointers.isEmpty()) {
+                currentDownTimeMs = 0L
+            }
         }
         return sink.injectFrame(downTime, eventTimeMs, action, actionIdx, snapshot)
     }
@@ -443,11 +560,13 @@ class DirectTouchInjector(
                     activePointers.remove(last.pointerId)
                 }
             }
+            currentDownTimeMs = 0L
         }
     }
 
     companion object {
         const val DEFAULT_FRAME_STEP_MS = 8L // ~120 Hz smooth swipe interpolation
+        private const val MAX_CANCELLED_PREFIX_HISTORY = 64
 
         internal fun interpolatePoint(
             points: List<DirectInjectPoint>,

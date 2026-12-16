@@ -1,19 +1,19 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Android 12+ (API 31-36) cloud backup and device-to-device transfer rules.
+   Preserves user-authored macros (Room database) and non-sensitive DataStore settings,
+   while explicitly excluding legacy ADB RSA private keys (files/adb).
+   Active ADB credentials are also stored in Context.noBackupFilesDir (never backed up).
 -->
 <data-extraction-rules>
-    <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <include domain="database" path="." />
+        <include domain="file" path="." />
+        <exclude domain="file" path="adb" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <include domain="database" path="." />
+        <include domain="file" path="." />
+        <exclude domain="file" path="adb" />
     </device-transfer>
-    -->
 </data-extraction-rules>

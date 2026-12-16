@@ -12,7 +12,9 @@ import com.example.direct.adb.AdbLaunchResult
 import com.example.direct.adb.AdbPairResult
 import com.example.direct.adb.AdbTlsClient
 import com.example.direct.protocol.DirectIpcProtocol
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,7 +34,9 @@ class WirelessAdbActivationManager(
     private val onActivatedChannel: suspend (DirectActivationChannel) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
-    private val keyStore = AdbKeyStore(File(appContext.filesDir, "adb"))
+    private val keyStore = AdbKeyStore(File(appContext.noBackupFilesDir, "adb")).apply {
+        runCatching { migrateFromLegacyDirIfNeeded(File(appContext.filesDir, "adb")) }
+    }
     private val adbClient = AdbTlsClient()
     private val operationMutex = Mutex()
 
@@ -73,6 +77,21 @@ class WirelessAdbActivationManager(
         notificationManager.dismiss()
     }
 
+    /**
+     * Resets any in-flight busy pairing phase (PAIRING / CONNECTING_ADB / LAUNCHING_HELPER)
+     * so timeouts, cancellations, or service stops never leave stale pairing UI state.
+     */
+    fun resetStalePairingState(
+        phase: WirelessPairingPhase = WirelessPairingPhase.IDLE,
+        note: String = "Wireless pairing stopped.",
+        error: String? = null
+    ) {
+        awaitingNotificationVisible = false
+        if (discovery.state.value.isBusy || phase == WirelessPairingPhase.FAILED) {
+            discovery.updatePhaseState(phase, note, error)
+        }
+    }
+
     suspend fun pairAndActivate(
         pairingCode: String,
         manualPairingEndpoint: String? = null,
@@ -101,65 +120,78 @@ class WirelessAdbActivationManager(
         }
 
         withContext(Dispatchers.IO) {
-            discovery.ensureDiscoveryRunning()
+            try {
+                discovery.ensureDiscoveryRunning()
 
-            val resolvedPairing = resolvePairingEndpoint(manualPairingEndpoint)
-            if (resolvedPairing == null) {
-                val msg = "No Wireless Debugging pairing port found. Keep the 'Pair device with pairing code' dialog open or enter IP:Port manually."
-                discovery.updatePhaseState(WirelessPairingPhase.FAILED, msg, msg)
-                if (updateNotification) {
-                    notificationManager.showResultNotification(
-                        success = false,
-                        message = msg,
-                        allowInlineCodeRetry = true,
-                        pairingEndpoint = null
-                    )
-                }
-                return@withContext DirectConnectResult.Failed(msg)
-            }
-
-            val (pairHost, pairPort) = resolvedPairing
-            discovery.updatePhaseState(
-                WirelessPairingPhase.PAIRING,
-                "Pairing with $pairHost:$pairPort using SPAKE2 + TLS 1.3..."
-            )
-            if (updateNotification) {
-                awaitingNotificationVisible = false
-                notificationManager.showProgressNotification("Pairing with $pairHost:$pairPort...")
-            }
-
-            val identity = runCatching { keyStore.getOrCreateIdentity() }.getOrElse { err ->
-                val msg = "Failed to prepare ADB RSA keypair: ${err.message ?: err.javaClass.simpleName}"
-                discovery.updatePhaseState(WirelessPairingPhase.FAILED, msg, msg)
-                return@withContext DirectConnectResult.Failed(msg)
-            }
-
-            when (val pairOutcome = adbClient.pair(pairHost, pairPort, cleanCode, identity)) {
-                is AdbPairResult.Failed -> {
-                    discovery.updatePhaseState(WirelessPairingPhase.FAILED, pairOutcome.reason, pairOutcome.reason)
+                val resolvedPairing = resolvePairingEndpoint(manualPairingEndpoint)
+                if (resolvedPairing == null) {
+                    val msg = "No Wireless Debugging pairing port found. Keep the 'Pair device with pairing code' dialog open or enter IP:Port manually."
+                    discovery.updatePhaseState(WirelessPairingPhase.FAILED, msg, msg)
                     if (updateNotification) {
                         notificationManager.showResultNotification(
                             success = false,
-                            message = pairOutcome.reason,
-                            allowInlineCodeRetry = pairOutcome.isBadCode,
-                            pairingEndpoint = discovery.state.value.pairingEndpoint
+                            message = msg,
+                            allowInlineCodeRetry = true,
+                            pairingEndpoint = null
                         )
                     }
-                    return@withContext DirectConnectResult.Failed(pairOutcome.reason)
+                    return@withContext DirectConnectResult.Failed(msg)
                 }
-                is AdbPairResult.Paired -> {
-                    keyStore.markPairedSuccessfully()
-                    discovery.setPairedKeyReady(true)
-                }
-            }
 
-            // Paired! Immediately discover _adb-tls-connect._tcp. and start Direct Helper.
-            launchAndConnectAfterTrust(
-                identity = identity,
-                manualConnectEndpoint = manualConnectEndpoint,
-                fallbackHost = pairHost,
-                updateNotification = updateNotification
-            )
+                val (pairHost, pairPort) = resolvedPairing
+                discovery.updatePhaseState(
+                    WirelessPairingPhase.PAIRING,
+                    "Pairing with $pairHost:$pairPort using SPAKE2 + TLS 1.3..."
+                )
+                if (updateNotification) {
+                    awaitingNotificationVisible = false
+                    notificationManager.showProgressNotification("Pairing with $pairHost:$pairPort...")
+                }
+
+                val identity = runCatching { keyStore.getOrCreateIdentity() }.getOrElse { err ->
+                    val msg = "Failed to prepare ADB RSA keypair: ${err.message ?: err.javaClass.simpleName}"
+                    discovery.updatePhaseState(WirelessPairingPhase.FAILED, msg, msg)
+                    return@withContext DirectConnectResult.Failed(msg)
+                }
+
+                when (val pairOutcome = adbClient.pair(pairHost, pairPort, cleanCode, identity)) {
+                    is AdbPairResult.Failed -> {
+                        discovery.updatePhaseState(WirelessPairingPhase.FAILED, pairOutcome.reason, pairOutcome.reason)
+                        if (updateNotification) {
+                            notificationManager.showResultNotification(
+                                success = false,
+                                message = pairOutcome.reason,
+                                allowInlineCodeRetry = pairOutcome.isBadCode,
+                                pairingEndpoint = discovery.state.value.pairingEndpoint
+                            )
+                        }
+                        return@withContext DirectConnectResult.Failed(pairOutcome.reason)
+                    }
+                    is AdbPairResult.Paired -> {
+                        keyStore.markPairedSuccessfully()
+                        discovery.setPairedKeyReady(true)
+                    }
+                }
+
+                // Paired! Immediately discover _adb-tls-connect._tcp. and start Direct Helper.
+                launchAndConnectAfterTrust(
+                    identity = identity,
+                    manualConnectEndpoint = manualConnectEndpoint,
+                    fallbackHost = pairHost,
+                    updateNotification = updateNotification
+                )
+            } catch (tce: TimeoutCancellationException) {
+                val msg = "Wireless pairing timed out before finishing. Keep Wireless Debugging open and retry."
+                resetStalePairingState(WirelessPairingPhase.FAILED, msg, msg)
+                throw tce
+            } catch (ce: CancellationException) {
+                resetStalePairingState(
+                    phase = WirelessPairingPhase.IDLE,
+                    note = "Wireless pairing was cancelled.",
+                    error = null
+                )
+                throw ce
+            }
         }
     }
 
@@ -179,19 +211,32 @@ class WirelessAdbActivationManager(
         }
 
         withContext(Dispatchers.IO) {
-            discovery.ensureDiscoveryRunning()
-            val identity = runCatching { keyStore.getOrCreateIdentity() }.getOrElse { err ->
-                val msg = "Failed to load saved ADB identity: ${err.message ?: err.javaClass.simpleName}"
-                discovery.updatePhaseState(WirelessPairingPhase.FAILED, msg, msg)
-                return@withContext DirectConnectResult.Failed(msg)
-            }
+            try {
+                discovery.ensureDiscoveryRunning()
+                val identity = runCatching { keyStore.getOrCreateIdentity() }.getOrElse { err ->
+                    val msg = "Failed to load saved ADB identity: ${err.message ?: err.javaClass.simpleName}"
+                    discovery.updatePhaseState(WirelessPairingPhase.FAILED, msg, msg)
+                    return@withContext DirectConnectResult.Failed(msg)
+                }
 
-            launchAndConnectAfterTrust(
-                identity = identity,
-                manualConnectEndpoint = manualConnectEndpoint,
-                fallbackHost = null,
-                updateNotification = updateNotification
-            )
+                launchAndConnectAfterTrust(
+                    identity = identity,
+                    manualConnectEndpoint = manualConnectEndpoint,
+                    fallbackHost = null,
+                    updateNotification = updateNotification
+                )
+            } catch (tce: TimeoutCancellationException) {
+                val msg = "Wireless Debugging reconnect timed out. Keep Wireless Debugging enabled and retry."
+                resetStalePairingState(WirelessPairingPhase.FAILED, msg, msg)
+                throw tce
+            } catch (ce: CancellationException) {
+                resetStalePairingState(
+                    phase = WirelessPairingPhase.IDLE,
+                    note = "Wireless Debugging reconnect was cancelled.",
+                    error = null
+                )
+                throw ce
+            }
         }
     }
 

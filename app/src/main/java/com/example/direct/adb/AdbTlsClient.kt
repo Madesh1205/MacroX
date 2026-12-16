@@ -16,6 +16,8 @@ import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.crypto.AEADBadTagException
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -185,12 +187,16 @@ class AdbTlsClient(
 
         val rawSocket = Socket()
         var sslSocket: SSLSocket? = null
+        var authHandshakeInProgress = false
         return try {
             rawSocket.tcpNoDelay = true
             rawSocket.connect(InetSocketAddress(host, port), timeoutMs)
             rawSocket.soTimeout = timeoutMs
 
-            var inStream: InputStream = BufferedInputStream(rawSocket.inputStream)
+            // Use the raw unbuffered socket stream prior to STLS so no TLS handshake bytes
+            // coalesced right after the 24-byte CMD_STLS packet can ever be read ahead into
+            // a discarded BufferedInputStream buffer before SSLSocket wraps rawSocket.
+            var inStream: InputStream = rawSocket.inputStream
             var outStream: OutputStream = rawSocket.outputStream
 
             // 1. Send initial ADB CNXN banner
@@ -216,6 +222,7 @@ class AdbTlsClient(
                         data = ByteArray(0)
                     )
                 )
+                authHandshakeInProgress = true
                 val tlsCtx = buildPairingSslContext(identity)
                 val wrapped = (tlsCtx.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
                     enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
@@ -226,12 +233,16 @@ class AdbTlsClient(
                 inStream = BufferedInputStream(wrapped.inputStream)
                 outStream = wrapped.outputStream
                 firstReply = readAdbPacket(inStream)
+            } else {
+                // Plaintext fallback (no STLS upgrade): safe to buffer remaining ADB traffic.
+                inStream = BufferedInputStream(rawSocket.inputStream)
             }
 
             // Handle optional RSA AUTH fallback if adbd didn't skip AUTH via mTLS client cert
             var sentPubKey = false
             var packet = firstReply
             while (packet.command == CMD_AUTH) {
+                authHandshakeInProgress = true
                 when (packet.arg0) {
                     AUTH_TOKEN -> {
                         if (!sentPubKey) {
@@ -254,6 +265,7 @@ class AdbTlsClient(
                     authRejected = true
                 )
             }
+            authHandshakeInProgress = false
 
             // 3. Execute POSIX shell launcher via shell,v2,raw (with legacy shell: fallback)
             val shellScript = buildHelperLaunchScript(
@@ -284,6 +296,26 @@ class AdbTlsClient(
                 reason = "Wireless ADB connection closed by device ($host:$port). Re-pair with a fresh 6-digit code if authorization expired.",
                 authRejected = true
             )
+        } catch (e: SSLException) {
+            if (isTlsCertificateAuthAlert(e) || (authHandshakeInProgress && isTransportClosureDuringAuth(e))) {
+                AdbLaunchResult.Failed(
+                    reason = "Wireless Debugging rejected MacroX's client certificate ($host:$port). Tap 'Pairing Notification & Settings' to pair once with a fresh 6-digit code.",
+                    authRejected = true
+                )
+            } else {
+                AdbLaunchResult.Failed(
+                    reason = "Wireless ADB TLS error ($host:$port): ${sanitizeSslMessage(e)}"
+                )
+            }
+        } catch (e: java.net.SocketException) {
+            if (authHandshakeInProgress) {
+                AdbLaunchResult.Failed(
+                    reason = "Wireless Debugging closed the TLS connection during authentication ($host:$port). Tap 'Pairing Notification & Settings' to pair once with a fresh 6-digit code.",
+                    authRejected = true
+                )
+            } else {
+                AdbLaunchResult.Failed("Wireless ADB shell launch failed ($host:$port): ${e.message ?: e.javaClass.simpleName}")
+            }
         } catch (e: Throwable) {
             AdbLaunchResult.Failed("Wireless ADB shell launch failed ($host:$port): ${e.message ?: e.javaClass.simpleName}")
         } finally {
@@ -356,24 +388,26 @@ class AdbTlsClient(
             when (pkt.command) {
                 CMD_WRTE -> {
                     if (pkt.arg1 == localId) {
-                        writeAdbPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
                         frameBuffer.write(pkt.data)
                         val parsed = drainShellV2Frames(frameBuffer)
                         outputText.append(parsed.textOutput)
                         val outStr = outputText.toString()
                         if (outStr.contains(LAUNCH_MISSING_APK_MARKER)) {
-                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
                             return ShellAttempt(AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path ($host:$port)."))
                         }
                         if (hasCompleteFailureLine(outStr)) {
-                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
                             val detail = parseLaunchFailure(outStr, sessionToken) ?: "unknown error"
                             return ShellAttempt(
                                 AdbLaunchResult.Failed("Direct Helper failed to start via Wireless ADB ($host:$port): $detail")
                             )
                         }
                         if (outStr.contains(LAUNCH_OK_MARKER)) {
-                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
                             return ShellAttempt(
                                 AdbLaunchResult.Launched(
                                     boundPort = parseBoundPort(outStr),
@@ -382,7 +416,8 @@ class AdbTlsClient(
                             )
                         }
                         if (parsed.exitCode != null) {
-                            writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                            sendBestEffortPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
                             val failureDetail = parseLaunchFailure(outStr, sessionToken)
                             return if (parsed.exitCode == 0 && failureDetail == null) {
                                 ShellAttempt(
@@ -400,6 +435,7 @@ class AdbTlsClient(
                                 )
                             }
                         }
+                        writeAdbPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
                     }
                 }
                 CMD_CLSE -> {
@@ -479,25 +515,28 @@ class AdbTlsClient(
             val pkt = readAdbPacket(inStream)
             when (pkt.command) {
                 CMD_WRTE -> if (pkt.arg1 == localId) {
-                    writeAdbPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
                     outputText.append(String(pkt.data, Charsets.UTF_8))
                     val outStr = outputText.toString()
                     if (outStr.contains(LAUNCH_MISSING_APK_MARKER)) {
-                        writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                        sendBestEffortPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                        sendBestEffortPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
                         return AdbLaunchResult.Failed("Could not locate installed MacroX APK via pm path ($host:$port).")
                     }
                     if (hasCompleteFailureLine(outStr)) {
-                        writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                        sendBestEffortPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                        sendBestEffortPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
                         val detail = parseLaunchFailure(outStr, sessionToken) ?: "unknown error"
                         return AdbLaunchResult.Failed("Direct Helper failed to start via Wireless ADB ($host:$port): $detail")
                     }
                     if (outStr.contains(LAUNCH_OK_MARKER)) {
-                        writeAdbPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
+                        sendBestEffortPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
+                        sendBestEffortPacket(outStream, AdbPacket(CMD_CLSE, localId, remoteId, ByteArray(0)))
                         return AdbLaunchResult.Launched(
                             boundPort = parseBoundPort(outStr),
                             diagnostic = parseLaunchDiagnostic(outStr, sessionToken)
                         )
                     }
+                    writeAdbPacket(outStream, AdbPacket(CMD_OKAY, localId, pkt.arg0, ByteArray(0)))
                 }
                 CMD_CLSE -> {
                     val outStr = outputText.toString()
@@ -606,6 +645,75 @@ class AdbTlsClient(
         private fun redactSecret(text: String, secret: String?): String {
             if (secret.isNullOrBlank()) return text
             return text.replace(secret, "[REDACTED]")
+        }
+
+        private val TLS_CERT_AUTH_ALERT_MARKERS = listOf(
+            "CERTIFICATE_REQUIRED",
+            "BAD_CERTIFICATE",
+            "UNKNOWN_CA",
+            "UNSUPPORTED_CERTIFICATE",
+            "CERTIFICATE_EXPIRED",
+            "CERTIFICATE_REVOKED",
+            "CERTIFICATE_UNKNOWN",
+            "ACCESS_DENIED",
+            "HANDSHAKE_FAILURE",
+            "certificate_required",
+            "bad_certificate"
+        )
+
+        internal fun isTlsCertificateAuthAlert(error: Throwable): Boolean {
+            var cur: Throwable? = error
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is SSLHandshakeException) return true
+                val msg = cur.message.orEmpty()
+                if (TLS_CERT_AUTH_ALERT_MARKERS.any { msg.contains(it, ignoreCase = true) }) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        private val TLS_AUTH_TRANSPORT_CLOSURE_MARKERS = listOf(
+            "broken pipe",
+            "connection reset",
+            "socket closed",
+            "eof",
+            "closed by peer",
+            "software caused connection abort"
+        )
+
+        internal fun isTransportClosureDuringAuth(error: Throwable): Boolean {
+            var cur: Throwable? = error
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is java.net.SocketException || cur is EOFException) return true
+                val msg = cur.message.orEmpty()
+                if (TLS_AUTH_TRANSPORT_CLOSURE_MARKERS.any { msg.contains(it, ignoreCase = true) }) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        private fun sendBestEffortPacket(outStream: OutputStream, packet: AdbPacket) {
+            runCatching { writeAdbPacket(outStream, packet) }
+        }
+
+        internal fun sanitizeSslMessage(error: Throwable): String {
+            val raw = error.message?.trim().orEmpty()
+            if (raw.isEmpty()) return error.javaClass.simpleName
+            // Strip low-level BoringSSL pointer addresses & file paths for user-facing messages
+            val cleaned = raw
+                .replace(Regex("ssl=0x[0-9a-fA-F]+:?\\s*"), "")
+                .replace(Regex("\\(external/boringssl/[^)]*\\)"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return cleaned.take(180).ifEmpty { error.javaClass.simpleName }
         }
 
         internal fun buildHelperLaunchScript(

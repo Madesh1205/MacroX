@@ -51,6 +51,8 @@ class SettingsRepository(private val context: Context) {
         val PREFER_DIRECT_MODE = booleanPreferencesKey("prefer_direct_mode")
         val AUTO_FALLBACK_ON_DISCONNECT = booleanPreferencesKey("auto_fallback_on_disconnect")
         val LAST_DIRECT_CHANNEL = stringPreferencesKey("last_direct_activation_channel")
+        val A11Y_DISCLOSURE_VERSION = intPreferencesKey("accessibility_disclosure_version")
+        val A11Y_DISCLOSURE_ACCEPTED_AT = longPreferencesKey("accessibility_disclosure_accepted_at_ms")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -105,7 +107,9 @@ class SettingsRepository(private val context: Context) {
             autoFallbackOnDisconnect = prefs[Keys.AUTO_FALLBACK_ON_DISCONNECT] ?: true,
             lastDirectActivationChannel = prefs[Keys.LAST_DIRECT_CHANNEL]?.let {
                 runCatching { DirectActivationChannel.valueOf(it) }.getOrNull()
-            } ?: DirectActivationChannel.NONE
+            } ?: DirectActivationChannel.NONE,
+            accessibilityDisclosureVersion = (prefs[Keys.A11Y_DISCLOSURE_VERSION] ?: 0).coerceAtLeast(0),
+            accessibilityDisclosureAcceptedAtMs = (prefs[Keys.A11Y_DISCLOSURE_ACCEPTED_AT] ?: 0L).coerceAtLeast(0L)
         )
     }
 
@@ -212,5 +216,22 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateLastDirectActivationChannel(channel: DirectActivationChannel) {
         context.settingsDataStore.edit { it[Keys.LAST_DIRECT_CHANNEL] = channel.name }
+    }
+
+    suspend fun recordAccessibilityDisclosureConsent(
+        version: Int,
+        acceptedAtMs: Long = System.currentTimeMillis()
+    ) {
+        context.settingsDataStore.edit {
+            it[Keys.A11Y_DISCLOSURE_VERSION] = version.coerceAtLeast(0)
+            it[Keys.A11Y_DISCLOSURE_ACCEPTED_AT] = acceptedAtMs.coerceAtLeast(0L)
+        }
+    }
+
+    suspend fun resetAccessibilityDisclosureConsent() {
+        context.settingsDataStore.edit {
+            it.remove(Keys.A11Y_DISCLOSURE_VERSION)
+            it.remove(Keys.A11Y_DISCLOSURE_ACCEPTED_AT)
+        }
     }
 }

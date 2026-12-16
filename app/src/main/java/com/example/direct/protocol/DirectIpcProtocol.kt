@@ -4,6 +4,8 @@ import com.example.direct.DirectPointerPoint
 import com.example.direct.DirectTouchEventFrame
 import com.example.playback.DispatchBatch
 import com.example.playback.ScaledStroke
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -53,7 +55,8 @@ data class DirectIpcRequest(
     val displayWidth: Int = 1080,
     val displayHeight: Int = 2400,
     val displayRotation: Int = 0,
-    val injectPayload: DirectInjectPayload? = null
+    val injectPayload: DirectInjectPayload? = null,
+    val cancelGestureId: String? = null
 )
 
 data class DirectIpcResponse(
@@ -77,15 +80,34 @@ sealed class DirectParseResult {
     data class Rejected(val code: String, val reason: String) : DirectParseResult()
 }
 
+sealed class BoundedLineResult {
+    data class Line(val text: String) : BoundedLineResult()
+    data object Eof : BoundedLineResult()
+    data object TooLarge : BoundedLineResult()
+}
+
 /**
- * Spec-compliant, zero-dependency recursive-descent JSON parser.
+ * Spec-compliant, zero-dependency recursive-descent JSON parser hardened against
+ * excessive nesting (`StackOverflowError`), oversized inputs, huge strings, and
+ * collection/node amplification attacks.
+ *
  * Works identically on pure JVM tests and inside Android `app_process` without
  * relying on Android framework `org.json` stubs or fragile substring matching.
  */
-internal class StrictJsonParser(private val src: String) {
+internal class StrictJsonParser(
+    private val src: String,
+    private val maxChars: Int = DirectIpcProtocol.MAX_FRAME_BYTES,
+    private val maxDepth: Int = MAX_JSON_DEPTH,
+    private val maxCollectionElements: Int = MAX_COLLECTION_ELEMENTS,
+    private val maxTotalValues: Int = MAX_TOTAL_VALUES,
+    private val maxStringLength: Int = MAX_STRING_LENGTH
+) {
     private var pos = 0
+    private var depth = 0
+    private var totalValues = 0
 
     fun parseObject(): Map<String, Any?>? {
+        if (src.length > maxChars) return null
         skipWs()
         if (pos >= src.length || src[pos] != '{') return null
         val obj = readObject() ?: return null
@@ -94,6 +116,7 @@ internal class StrictJsonParser(private val src: String) {
     }
 
     private fun readValue(): Any? {
+        if (++totalValues > maxTotalValues) return INVALID
         skipWs()
         if (pos >= src.length) return INVALID
         return when (src[pos]) {
@@ -110,62 +133,78 @@ internal class StrictJsonParser(private val src: String) {
 
     private fun readObject(): Map<String, Any?>? {
         if (pos >= src.length || src[pos] != '{') return null
-        pos++ // '{'
-        skipWs()
-        val map = LinkedHashMap<String, Any?>()
-        if (pos < src.length && src[pos] == '}') {
-            pos++
-            return map
-        }
-        while (pos < src.length) {
+        if (depth >= maxDepth) return null
+        depth++
+        try {
+            pos++ // '{'
             skipWs()
-            if (pos >= src.length || src[pos] != '"') return null
-            val key = readString() ?: return null
-            skipWs()
-            if (pos >= src.length || src[pos] != ':') return null
-            pos++ // ':'
-            val value = readValue()
-            if (value === INVALID) return null
-            map[key] = value
-            skipWs()
-            if (pos >= src.length) return null
-            when (src[pos]) {
-                ',' -> pos++
-                '}' -> {
-                    pos++
-                    return map
-                }
-                else -> return null
+            val map = LinkedHashMap<String, Any?>()
+            if (pos < src.length && src[pos] == '}') {
+                pos++
+                return map
             }
+            var count = 0
+            while (pos < src.length) {
+                if (++count > maxCollectionElements) return null
+                skipWs()
+                if (pos >= src.length || src[pos] != '"') return null
+                val key = readString() ?: return null
+                skipWs()
+                if (pos >= src.length || src[pos] != ':') return null
+                pos++ // ':'
+                val value = readValue()
+                if (value === INVALID) return null
+                map[key] = value
+                skipWs()
+                if (pos >= src.length) return null
+                when (src[pos]) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        } finally {
+            depth--
         }
-        return null
     }
 
     private fun readArray(): List<Any?>? {
         if (pos >= src.length || src[pos] != '[') return null
-        pos++ // '['
-        skipWs()
-        val list = ArrayList<Any?>()
-        if (pos < src.length && src[pos] == ']') {
-            pos++
-            return list
-        }
-        while (pos < src.length) {
-            val value = readValue()
-            if (value === INVALID) return null
-            list.add(value)
+        if (depth >= maxDepth) return null
+        depth++
+        try {
+            pos++ // '['
             skipWs()
-            if (pos >= src.length) return null
-            when (src[pos]) {
-                ',' -> pos++
-                ']' -> {
-                    pos++
-                    return list
-                }
-                else -> return null
+            val list = ArrayList<Any?>()
+            if (pos < src.length && src[pos] == ']') {
+                pos++
+                return list
             }
+            var count = 0
+            while (pos < src.length) {
+                if (++count > maxCollectionElements) return null
+                val value = readValue()
+                if (value === INVALID) return null
+                list.add(value)
+                skipWs()
+                if (pos >= src.length) return null
+                when (src[pos]) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        } finally {
+            depth--
         }
-        return null
     }
 
     private fun readString(): String? {
@@ -178,6 +217,7 @@ internal class StrictJsonParser(private val src: String) {
                 c == '"' -> return sb.toString()
                 c == '\\' -> {
                     if (pos >= src.length) return null
+                    if (sb.length >= maxStringLength) return null
                     when (val esc = src[pos++]) {
                         '"', '\\', '/' -> sb.append(esc)
                         'b' -> sb.append('\b')
@@ -196,7 +236,10 @@ internal class StrictJsonParser(private val src: String) {
                     }
                 }
                 c.code < 0x20 -> return null
-                else -> sb.append(c)
+                else -> {
+                    if (sb.length >= maxStringLength) return null
+                    sb.append(c)
+                }
             }
         }
         return null
@@ -206,20 +249,29 @@ internal class StrictJsonParser(private val src: String) {
         val start = pos
         if (pos < src.length && src[pos] == '-') pos++
         if (pos >= src.length || src[pos] !in '0'..'9') return null
-        while (pos < src.length && src[pos] in '0'..'9') pos++
+        while (pos < src.length && src[pos] in '0'..'9') {
+            pos++
+            if (pos - start > MAX_NUMBER_CHARS) return null
+        }
         var isFloat = false
         if (pos < src.length && src[pos] == '.') {
             isFloat = true
             pos++
             if (pos >= src.length || src[pos] !in '0'..'9') return null
-            while (pos < src.length && src[pos] in '0'..'9') pos++
+            while (pos < src.length && src[pos] in '0'..'9') {
+                pos++
+                if (pos - start > MAX_NUMBER_CHARS) return null
+            }
         }
         if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
             isFloat = true
             pos++
             if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
             if (pos >= src.length || src[pos] !in '0'..'9') return null
-            while (pos < src.length && src[pos] in '0'..'9') pos++
+            while (pos < src.length && src[pos] in '0'..'9') {
+                pos++
+                if (pos - start > MAX_NUMBER_CHARS) return null
+            }
         }
         val token = src.substring(start, pos)
         return if (isFloat) {
@@ -235,7 +287,12 @@ internal class StrictJsonParser(private val src: String) {
         }
     }
 
-    private companion object {
+    internal companion object {
+        const val MAX_JSON_DEPTH = 16
+        const val MAX_COLLECTION_ELEMENTS = 1_024
+        const val MAX_TOTAL_VALUES = 12_000
+        const val MAX_STRING_LENGTH = 8_192
+        const val MAX_NUMBER_CHARS = 64
         val INVALID = Any()
     }
 }
@@ -249,6 +306,7 @@ object DirectIpcProtocol {
     const val PROTOCOL_VERSION = 1
     const val MAX_FRAME_BYTES = 65_536
     const val MAX_SIMULTANEOUS_POINTERS = 10
+    const val MAX_BATCH_STROKES = 64
     const val MAX_GESTURE_DURATION_MS = 60_000L
     const val MAX_STROKE_POINTS = 512
     const val TOKEN_HEX_LENGTH = 64
@@ -288,6 +346,15 @@ object DirectIpcProtocol {
 
     fun encodeSimpleRequest(command: DirectIpcCommand, token: String): String {
         return """{"cmd":"${command.name}","token":"${escapeJson(token)}"}"""
+    }
+
+    fun encodeCancelInjectionRequest(token: String, gestureId: String? = null): String {
+        val gid = gestureId?.trim().orEmpty()
+        return if (gid.isEmpty()) {
+            encodeSimpleRequest(DirectIpcCommand.CANCEL_INJECTION, token)
+        } else {
+            """{"cmd":"CANCEL_INJECTION","token":"${escapeJson(token)}","gid":"${escapeJson(gid)}"}"""
+        }
     }
 
     fun encodeStartCaptureRequest(
@@ -361,8 +428,36 @@ object DirectIpcProtocol {
         return sb.toString()
     }
 
+    /**
+     * Reads a single `\n`-delimited UTF-8 line from [input] without ever allocating more than
+     * [maxBytes] bytes in memory (prevents OOM from unauthenticated peers streaming unbounded
+     * payloads without a newline).
+     */
+    fun readBoundedLine(input: InputStream, maxBytes: Int = MAX_FRAME_BYTES): BoundedLineResult {
+        val out = ByteArrayOutputStream(256)
+        var sawAnyByte = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (!sawAnyByte) {
+                    BoundedLineResult.Eof
+                } else {
+                    BoundedLineResult.Line(String(out.toByteArray(), Charsets.UTF_8).trimEnd('\r'))
+                }
+            }
+            sawAnyByte = true
+            if (b == '\n'.code) {
+                return BoundedLineResult.Line(String(out.toByteArray(), Charsets.UTF_8).trimEnd('\r'))
+            }
+            if (out.size() >= maxBytes) {
+                return BoundedLineResult.TooLarge
+            }
+            out.write(b)
+        }
+    }
+
     fun decodeTouchFrameEvent(line: String): DirectTouchEventFrame? {
-        if (line.length > MAX_FRAME_BYTES) return null
+        if (line.length > MAX_FRAME_BYTES || line.toByteArray(Charsets.UTF_8).size > MAX_FRAME_BYTES) return null
         val obj = StrictJsonParser(line).parseObject() ?: return null
         if (obj["type"] as? String != "TOUCH_FRAME") return null
         val action = (obj["a"] as? Number)?.toInt() ?: return null
@@ -390,7 +485,7 @@ object DirectIpcProtocol {
     }
 
     fun parseResponse(rawLine: String?): DirectIpcResponse? {
-        if (rawLine.isNullOrBlank() || rawLine.length > MAX_FRAME_BYTES) return null
+        if (rawLine.isNullOrBlank() || rawLine.length > MAX_FRAME_BYTES || rawLine.toByteArray(Charsets.UTF_8).size > MAX_FRAME_BYTES) return null
         val obj = StrictJsonParser(rawLine).parseObject() ?: return null
         val status = obj["status"] as? String ?: return null
         return DirectIpcResponse(
@@ -420,7 +515,7 @@ object DirectIpcProtocol {
     }
 
     fun parseAndValidateRequest(rawLine: String): DirectParseResult {
-        if (rawLine.length > MAX_FRAME_BYTES) {
+        if (rawLine.length > MAX_FRAME_BYTES || rawLine.toByteArray(Charsets.UTF_8).size > MAX_FRAME_BYTES) {
             return DirectParseResult.Rejected("FRAME_TOO_LARGE", "IPC frame exceeds 64 KB safety bound.")
         }
         val obj = StrictJsonParser(rawLine).parseObject()
@@ -455,23 +550,7 @@ object DirectIpcProtocol {
                 val gid = (obj["gid"] as? String).orEmpty()
                 val strokes = parseStrokes(obj["strokes"])
                     ?: return DirectParseResult.Rejected("INVALID_PAYLOAD", "Malformed or out-of-bounds gesture payload.")
-                if (strokes.isEmpty() || strokes.size > MAX_SIMULTANEOUS_POINTERS) {
-                    return DirectParseResult.Rejected(
-                        "INVALID_STROKE_COUNT",
-                        "Stroke count must be between 1 and $MAX_SIMULTANEOUS_POINTERS."
-                    )
-                }
-                for (s in strokes) {
-                    if (s.durationMs <= 0L || s.durationMs > MAX_GESTURE_DURATION_MS) {
-                        return DirectParseResult.Rejected("INVALID_DURATION", "Stroke duration out of bounds.")
-                    }
-                    if (s.points.isEmpty() || s.points.size > MAX_STROKE_POINTS) {
-                        return DirectParseResult.Rejected("INVALID_POINTS", "Stroke point count out of bounds.")
-                    }
-                    if (s.points.any { !it.x.isFinite() || !it.y.isFinite() || it.x < 0f || it.y < 0f || it.x > 16384f || it.y > 16384f }) {
-                        return DirectParseResult.Rejected("INVALID_COORDS", "Touch coordinate out of safe bounds.")
-                    }
-                }
+                validateInjectStrokes(strokes)?.let { rejected -> return rejected }
                 DirectParseResult.Valid(
                     DirectIpcRequest(
                         command = cmd,
@@ -480,8 +559,122 @@ object DirectIpcProtocol {
                     )
                 )
             }
+            DirectIpcCommand.CANCEL_INJECTION -> {
+                val gid = (obj["gid"] as? String)?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 }
+                DirectParseResult.Valid(
+                    DirectIpcRequest(
+                        command = cmd,
+                        token = token,
+                        cancelGestureId = gid
+                    )
+                )
+            }
             else -> DirectParseResult.Valid(DirectIpcRequest(command = cmd, token = token))
         }
+    }
+
+    /**
+     * Strictly validates a gesture batch's pointer IDs, coordinates, monotonic point timestamps,
+     * same-finger non-overlapping lifetimes, and peak simultaneous pointer concurrency.
+     *
+     * Valid simultaneous multitouch across distinct `fingerId`s (up to [MAX_SIMULTANEOUS_POINTERS])
+     * and valid sequential reuse of the same `fingerId` (`nextStart >= prevEnd`) are preserved.
+     * Returns `null` when valid, or a [DirectParseResult.Rejected] describing the exact defect.
+     */
+    fun validateInjectStrokes(strokes: List<DirectInjectStroke>): DirectParseResult.Rejected? {
+        if (strokes.isEmpty() || strokes.size > MAX_BATCH_STROKES) {
+            return DirectParseResult.Rejected(
+                "INVALID_STROKE_COUNT",
+                "Stroke count must be between 1 and $MAX_BATCH_STROKES."
+            )
+        }
+        val strokesByFinger = HashMap<Int, MutableList<DirectInjectStroke>>()
+        for (s in strokes) {
+            if (s.fingerId !in 0 until MAX_SIMULTANEOUS_POINTERS) {
+                return DirectParseResult.Rejected(
+                    "INVALID_FINGER_ID",
+                    "Finger ID ${s.fingerId} is out of valid range 0..${MAX_SIMULTANEOUS_POINTERS - 1}."
+                )
+            }
+            if (s.relativeStartTimeMs < 0L || s.relativeStartTimeMs > MAX_GESTURE_DURATION_MS) {
+                return DirectParseResult.Rejected(
+                    "INVALID_TIMING",
+                    "Stroke start offset ${s.relativeStartTimeMs}ms is out of bounds."
+                )
+            }
+            if (s.durationMs <= 0L || s.durationMs > MAX_GESTURE_DURATION_MS) {
+                return DirectParseResult.Rejected("INVALID_DURATION", "Stroke duration out of bounds.")
+            }
+            if (s.relativeStartTimeMs > Long.MAX_VALUE - s.durationMs) {
+                return DirectParseResult.Rejected("INVALID_TIMING", "Stroke timing overflow.")
+            }
+            if (s.points.isEmpty() || s.points.size > MAX_STROKE_POINTS) {
+                return DirectParseResult.Rejected("INVALID_POINTS", "Stroke point count out of bounds.")
+            }
+            var prevPointTimeMs = -1L
+            for (pt in s.points) {
+                if (!pt.x.isFinite() || !pt.y.isFinite() || pt.x < 0f || pt.y < 0f || pt.x > 16384f || pt.y > 16384f) {
+                    return DirectParseResult.Rejected("INVALID_COORDS", "Touch coordinate out of safe bounds.")
+                }
+                if (pt.relativeTimeMs < 0L || pt.relativeTimeMs > MAX_GESTURE_DURATION_MS) {
+                    return DirectParseResult.Rejected("INVALID_TIMING", "Point relative timestamp out of bounds.")
+                }
+                if (pt.relativeTimeMs < prevPointTimeMs) {
+                    return DirectParseResult.Rejected(
+                        "INVALID_TIMING",
+                        "Stroke point timestamps must be monotonically non-decreasing."
+                    )
+                }
+                prevPointTimeMs = pt.relativeTimeMs
+            }
+            strokesByFinger.getOrPut(s.fingerId) { mutableListOf() }.add(s)
+        }
+
+        // Reject overlapping strokes that reuse the same fingerId while it is already active.
+        for ((fingerId, fingerStrokes) in strokesByFinger) {
+            if (fingerStrokes.size <= 1) continue
+            fingerStrokes.sortWith(
+                compareBy<DirectInjectStroke> { it.relativeStartTimeMs }.thenBy { it.durationMs }
+            )
+            for (i in 1 until fingerStrokes.size) {
+                val prev = fingerStrokes[i - 1]
+                val next = fingerStrokes[i]
+                val prevEndMs = prev.relativeStartTimeMs + prev.durationMs
+                if (next.relativeStartTimeMs < prevEndMs) {
+                    return DirectParseResult.Rejected(
+                        "OVERLAPPING_FINGER_STROKE",
+                        "Overlapping strokes for fingerId=$fingerId (previous ends at ${prevEndMs}ms, next starts at ${next.relativeStartTimeMs}ms)."
+                    )
+                }
+            }
+        }
+
+        if (computePeakSimultaneousPointers(strokes) > MAX_SIMULTANEOUS_POINTERS) {
+            return DirectParseResult.Rejected(
+                "INVALID_STROKE_COUNT",
+                "Simultaneous pointer count exceeds maximum of $MAX_SIMULTANEOUS_POINTERS."
+            )
+        }
+        return null
+    }
+
+    private fun computePeakSimultaneousPointers(strokes: List<DirectInjectStroke>): Int {
+        if (strokes.isEmpty()) return 0
+        val events = ArrayList<Pair<Long, Int>>(strokes.size * 2)
+        for (s in strokes) {
+            val start = s.relativeStartTimeMs.coerceAtLeast(0L)
+            val end = start + s.durationMs.coerceAtLeast(1L)
+            events.add(start to +1)
+            events.add(end to -1)
+        }
+        events.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
+        var current = 0
+        var peak = 0
+        for ((_, delta) in events) {
+            current += delta
+            if (current > peak) peak = current
+        }
+        return peak
     }
 
     private fun parseStrokes(raw: Any?): List<DirectInjectStroke>? {
@@ -500,12 +693,12 @@ object DirectIpcProtocol {
                 val x = (tuple[0] as? Number)?.toFloat() ?: return null
                 val y = (tuple[1] as? Number)?.toFloat() ?: return null
                 val relT = (tuple[2] as? Number)?.toLong() ?: return null
-                points.add(DirectInjectPoint(x = x, y = y, relativeTimeMs = relT.coerceAtLeast(0L)))
+                points.add(DirectInjectPoint(x = x, y = y, relativeTimeMs = relT))
             }
             result.add(
                 DirectInjectStroke(
-                    fingerId = fingerId.coerceIn(0, MAX_SIMULTANEOUS_POINTERS - 1),
-                    relativeStartTimeMs = startMs.coerceAtLeast(0L),
+                    fingerId = fingerId,
+                    relativeStartTimeMs = startMs,
                     durationMs = durMs,
                     points = points
                 )

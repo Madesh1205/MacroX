@@ -39,6 +39,7 @@ import java.io.File
 import java.io.FileDescriptor
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
@@ -54,9 +55,13 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.AEADBadTagException
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
+import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
+import javax.security.auth.x500.X500Principal
 
 /**
  * Pure-JVM verification suite for Android 11+ Wireless Debugging pairing/launch crypto
@@ -374,7 +379,7 @@ class WirelessPairingAndShizukuTest {
             val serverFuture = executor.submit {
                 mockAdbd.accept().use { raw ->
                     raw.soTimeout = 5_000
-                    var inStream = BufferedInputStream(raw.inputStream)
+                    var inStream: java.io.InputStream = raw.inputStream
                     var outStream = raw.outputStream
 
                     val cnxn = AdbTlsClient.readAdbPacket(inStream)
@@ -467,10 +472,23 @@ class WirelessPairingAndShizukuTest {
                     assertEquals(AdbTlsClient.CMD_OKAY, okAck.command)
 
                     val exitPayload = AdbTlsClient.encodeShellV2Frame(3, byteArrayOf(0))
-                    AdbTlsClient.writeAdbPacket(
-                        outStream,
-                        AdbTlsClient.AdbPacket(AdbTlsClient.CMD_WRTE, serverRemoteId, clientLocalId, exitPayload)
-                    )
+                    try {
+                        AdbTlsClient.writeAdbPacket(
+                            outStream,
+                            AdbTlsClient.AdbPacket(AdbTlsClient.CMD_WRTE, serverRemoteId, clientLocalId, exitPayload)
+                        )
+                    } catch (_: SocketException) {
+                        // Client legitimately closes the socket immediately after receiving
+                        // LAUNCH_OK_MARKER and sending CMD_OKAY/CMD_CLSE; tolerate peer close
+                        // during post-launch exit-frame teardown without masking auth/protocol errors.
+                    } catch (teardownErr: SSLException) {
+                        val msg = teardownErr.message.orEmpty().lowercase()
+                        val isPeerClose = teardownErr.cause is SocketException ||
+                            msg.contains("closed") ||
+                            msg.contains("broken pipe") ||
+                            msg.contains("reset")
+                        if (!isPeerClose) throw teardownErr
+                    }
                 }
             }
 
@@ -1198,11 +1216,382 @@ class WirelessPairingAndShizukuTest {
         }
     }
 
+    @Test
+    fun adbKeyStore_keyManagerAlwaysPresentsClientCertRegardlessOfServerIssuers() {
+        val tempDir = Files.createTempDirectory("macrox_km_test").toFile()
+        try {
+            val identity = AdbKeyStore(tempDir, "macrox@test").getOrCreateIdentity()
+            val managers = identity.buildKeyManagers()
+            assertEquals(1, managers.size)
+            val km = managers[0] as? X509ExtendedKeyManager
+            assertNotNull("Expected explicit X509ExtendedKeyManager", km)
+            km!!
+
+            val unrelatedIssuers = arrayOf(X500Principal("CN=Android ADB CA"))
+            assertEquals(
+                AdbKeyStore.ADB_KEY_ALIAS,
+                km.chooseClientAlias(arrayOf("RSA"), unrelatedIssuers, null)
+            )
+            assertEquals(
+                AdbKeyStore.ADB_KEY_ALIAS,
+                km.chooseClientAlias(arrayOf("EC", "RSA"), unrelatedIssuers, null)
+            )
+            assertEquals(
+                AdbKeyStore.ADB_KEY_ALIAS,
+                km.chooseEngineClientAlias(arrayOf("RSA"), unrelatedIssuers, null)
+            )
+            assertEquals(
+                AdbKeyStore.ADB_KEY_ALIAS,
+                km.chooseClientAlias(null, unrelatedIssuers, null)
+            )
+            assertNull(km.chooseClientAlias(arrayOf("EC"), unrelatedIssuers, null))
+            assertArrayEquals(arrayOf(AdbKeyStore.ADB_KEY_ALIAS), km.getClientAliases("RSA", unrelatedIssuers))
+            assertArrayEquals(arrayOf(identity.certificate), km.getCertificateChain(AdbKeyStore.ADB_KEY_ALIAS))
+            assertEquals(identity.keyPair.private, km.getPrivateKey(AdbKeyStore.ADB_KEY_ALIAS))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun adbTlsClient_launchDirectHelperOverStrictMtlsTls13_presentsClientCertificateEvenWithUnrelatedIssuers() {
+        val tempDir = Files.createTempDirectory("macrox_strict_mtls_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val clientIdentity = AdbKeyStore(File(tempDir, "client"), "macrox@client").getOrCreateIdentity()
+            val serverIdentity = AdbKeyStore(File(tempDir, "server"), "adbd@server").getOrCreateIdentity()
+            val unrelatedCaIdentity = AdbKeyStore(File(tempDir, "ca"), "other@ca").getOrCreateIdentity()
+
+            val serverCtx = buildServerSslContextWithIssuers(
+                identity = serverIdentity,
+                acceptedIssuersList = arrayOf(unrelatedCaIdentity.certificate),
+                rejectClientCert = false
+            )
+            val serverSocket = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+                soTimeout = 5_000
+            }
+
+            val receivedClientCertFuture = executor.submit<X509Certificate?> {
+                serverSocket.accept().use { raw ->
+                    val rawIn = raw.inputStream
+                    val rawOut = raw.outputStream
+
+                    val cnxn = AdbTlsClient.readAdbPacket(rawIn)
+                    assertEquals(AdbTlsClient.CMD_CNXN, cnxn.command)
+
+                    AdbTlsClient.writeAdbPacket(rawOut, AdbTlsClient.AdbPacket(AdbTlsClient.CMD_STLS, 1, 0, ByteArray(0)))
+                    val stlsAck = AdbTlsClient.readAdbPacket(rawIn)
+                    assertEquals(AdbTlsClient.CMD_STLS, stlsAck.command)
+
+                    val tls = (serverCtx.socketFactory.createSocket(
+                        raw,
+                        raw.inetAddress.hostAddress,
+                        raw.port,
+                        true
+                    ) as SSLSocket).apply {
+                        useClientMode = false
+                        needClientAuth = true
+                        enabledProtocols = arrayOf("TLSv1.3")
+                        soTimeout = 5_000
+                        startHandshake()
+                    }
+                    tls.use { tlsSock ->
+                        val peerCert = tlsSock.session.peerCertificates.firstOrNull() as? X509Certificate
+                        val tlsIn = BufferedInputStream(tlsSock.inputStream)
+                        val tlsOut = tlsSock.outputStream
+                        AdbTlsClient.writeAdbPacket(
+                            tlsOut,
+                            AdbTlsClient.AdbPacket(
+                                AdbTlsClient.CMD_CNXN,
+                                AdbTlsClient.A_VERSION,
+                                AdbTlsClient.MAX_PAYLOAD,
+                                "device::ro.product.name=test\u0000".toByteArray(Charsets.UTF_8)
+                            )
+                        )
+                        val openPkt = AdbTlsClient.readAdbPacket(tlsIn)
+                        assertEquals(AdbTlsClient.CMD_OPEN, openPkt.command)
+                        val remoteId = 9
+                        AdbTlsClient.writeAdbPacket(tlsOut, AdbTlsClient.AdbPacket(AdbTlsClient.CMD_OKAY, remoteId, openPkt.arg0, ByteArray(0)))
+                        // Read stdin token write
+                        val wrte = AdbTlsClient.readAdbPacket(tlsIn)
+                        assertEquals(AdbTlsClient.CMD_WRTE, wrte.command)
+                        val outPayload = "${AdbTlsClient.HELPER_BOUND_PREFIX}47821\n${AdbTlsClient.LAUNCH_OK_MARKER}\n"
+                            .toByteArray(Charsets.UTF_8)
+                        AdbTlsClient.writeAdbPacket(
+                            tlsOut,
+                            AdbTlsClient.AdbPacket(
+                                AdbTlsClient.CMD_WRTE,
+                                remoteId,
+                                openPkt.arg0,
+                                AdbTlsClient.encodeShellV2Frame(1, outPayload)
+                            )
+                        )
+                        peerCert
+                    }
+                }
+            }
+
+            val client = AdbTlsClient()
+            val res = client.launchDirectHelper(
+                host = "127.0.0.1",
+                port = serverSocket.localPort,
+                identity = clientIdentity,
+                appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                processTag = UsbAdbActivationHelper.HELPER_PROCESS_TAG,
+                ipcPort = 47821,
+                sessionToken = "strict-mtls-token-123",
+                timeoutMs = 5_000
+            )
+            val peerCert = receivedClientCertFuture.get(5, TimeUnit.SECONDS)
+            serverSocket.close()
+
+            assertTrue("Expected Launched over strict mTLS, got $res", res is AdbLaunchResult.Launched)
+            assertEquals(47821, (res as AdbLaunchResult.Launched).boundPort)
+            assertNotNull("Server must receive client X.509 certificate", peerCert)
+            assertArrayEquals(clientIdentity.certificate.encoded, peerCert!!.encoded)
+        } finally {
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun adbTlsClient_tlsCertificateRejectionMarksAuthRejectedAndSanitizesBoringSslError() {
+        val boringSslEx = SSLException(
+            "Read error: ssl=0xb400006f9fe14a18: Failure in SSL library, usually a protocol error " +
+                "error:1000045c:SSL routines:OPENSSL_internal:TLSV1_ALERT_CERTIFICATE_REQUIRED " +
+                "(external/boringssl/src/ssl/tls_record.cc:491 0xb400006f4fe75ae0:0x00000003)"
+        )
+        assertTrue(AdbTlsClient.isTlsCertificateAuthAlert(boringSslEx))
+        assertTrue(AdbTlsClient.isTlsCertificateAuthAlert(SSLException("TLSV1_ALERT_BAD_CERTIFICATE")))
+        assertTrue(AdbTlsClient.isTlsCertificateAuthAlert(SSLHandshakeException("Remote host terminated the handshake")))
+        assertFalse(AdbTlsClient.isTlsCertificateAuthAlert(SSLException("Broken pipe")))
+
+        val sanitized = AdbTlsClient.sanitizeSslMessage(boringSslEx)
+        assertFalse("Sanitized message should strip pointer addresses", sanitized.contains("0xb40000"))
+        assertFalse("Sanitized message should strip source path", sanitized.contains("external/boringssl"))
+
+        // End-to-end loopback check: when server rejects the client cert, launchDirectHelper sets authRejected = true
+        val tempDir = Files.createTempDirectory("macrox_reject_cert_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val clientIdentity = AdbKeyStore(File(tempDir, "client"), "macrox@client").getOrCreateIdentity()
+            val serverIdentity = AdbKeyStore(File(tempDir, "server"), "adbd@server").getOrCreateIdentity()
+            val serverCtx = buildServerSslContextWithIssuers(
+                identity = serverIdentity,
+                acceptedIssuersList = emptyArray(),
+                rejectClientCert = true
+            )
+            val serverSocket = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+                soTimeout = 5_000
+            }
+            val serverFut = executor.submit {
+                runCatching {
+                    serverSocket.accept().use { raw ->
+                        val rawIn = raw.inputStream
+                        val rawOut = raw.outputStream
+                        AdbTlsClient.readAdbPacket(rawIn)
+                        AdbTlsClient.writeAdbPacket(rawOut, AdbTlsClient.AdbPacket(AdbTlsClient.CMD_STLS, 1, 0, ByteArray(0)))
+                        AdbTlsClient.readAdbPacket(rawIn)
+                        val tls = (serverCtx.socketFactory.createSocket(
+                            raw,
+                            raw.inetAddress.hostAddress,
+                            raw.port,
+                            true
+                        ) as SSLSocket).apply {
+                            useClientMode = false
+                            needClientAuth = true
+                            enabledProtocols = arrayOf("TLSv1.3")
+                            soTimeout = 5_000
+                        }
+                        tls.use { it.startHandshake() }
+                    }
+                }
+            }
+
+            val res = AdbTlsClient().launchDirectHelper(
+                host = "127.0.0.1",
+                port = serverSocket.localPort,
+                identity = clientIdentity,
+                appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                processTag = UsbAdbActivationHelper.HELPER_PROCESS_TAG,
+                ipcPort = 47821,
+                sessionToken = "rejected-cert-token",
+                timeoutMs = 5_000
+            )
+            serverFut.get(5, TimeUnit.SECONDS)
+            serverSocket.close()
+
+            assertTrue("Expected Failed result when server rejects cert, got $res", res is AdbLaunchResult.Failed)
+            val failed = res as AdbLaunchResult.Failed
+            assertTrue("Expected authRejected=true so stale PAIRED KEY READY clears, got $failed", failed.authRejected)
+            assertFalse("User-facing error must not dump BoringSSL hex pointer", failed.reason.contains("ssl=0x"))
+        } finally {
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun adbTlsClient_socketCloseDuringTls13AuthHandshakeMarksAuthRejected() {
+        assertTrue(AdbTlsClient.isTransportClosureDuringAuth(java.net.SocketException("Broken pipe")))
+        assertTrue(AdbTlsClient.isTransportClosureDuringAuth(SSLException("Connection reset")))
+        assertFalse(AdbTlsClient.isTransportClosureDuringAuth(SSLException("Unrelated protocol error")))
+
+        val tempDir = Files.createTempDirectory("macrox_tls_rst_auth_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val clientIdentity = AdbKeyStore(File(tempDir, "client"), "macrox@client").getOrCreateIdentity()
+            repeat(6) {
+                val serverSocket = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+                    soTimeout = 5_000
+                }
+                val serverFut = executor.submit {
+                    runCatching {
+                        serverSocket.accept().use { raw ->
+                            val rawIn = raw.inputStream
+                            val rawOut = raw.outputStream
+                            AdbTlsClient.readAdbPacket(rawIn)
+                            AdbTlsClient.writeAdbPacket(rawOut, AdbTlsClient.AdbPacket(AdbTlsClient.CMD_STLS, 1, 0, ByteArray(0)))
+                            AdbTlsClient.readAdbPacket(rawIn)
+                            // Force TCP RST immediately as client enters TLS 1.3 auth handshake
+                            runCatching { raw.setSoLinger(true, 0) }
+                            raw.close()
+                        }
+                    }
+                }
+
+                val res = AdbTlsClient().launchDirectHelper(
+                    host = "127.0.0.1",
+                    port = serverSocket.localPort,
+                    identity = clientIdentity,
+                    appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                    helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                    processTag = UsbAdbActivationHelper.HELPER_PROCESS_TAG,
+                    ipcPort = 47821,
+                    sessionToken = "tls-reset-auth-token",
+                    timeoutMs = 5_000
+                )
+                serverFut.get(5, TimeUnit.SECONDS)
+                serverSocket.close()
+
+                assertTrue("Expected Failed on handshake socket close, got $res", res is AdbLaunchResult.Failed)
+                val failed = res as AdbLaunchResult.Failed
+                assertTrue(
+                    "Socket closure during TLS handshake must mark authRejected=true so stale PAIRED KEY READY clears, got $failed",
+                    failed.authRejected
+                )
+            }
+        } finally {
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun adbTlsClient_immediateServerCloseAfterLaunchOkMarkerStillReturnsLaunched() {
+        val tempDir = Files.createTempDirectory("macrox_post_launch_close_test").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val clientIdentity = AdbKeyStore(File(tempDir, "client"), "macrox@client").getOrCreateIdentity()
+            val serverIdentity = AdbKeyStore(File(tempDir, "server"), "adbd@server").getOrCreateIdentity()
+            val serverCtx = buildServerSslContext(serverIdentity)
+
+            repeat(10) {
+                val serverSocket = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+                    soTimeout = 5_000
+                }
+                val serverFut = executor.submit {
+                    serverSocket.accept().use { raw ->
+                        val rawIn = raw.inputStream
+                        val rawOut = raw.outputStream
+                        AdbTlsClient.readAdbPacket(rawIn)
+                        AdbTlsClient.writeAdbPacket(rawOut, AdbTlsClient.AdbPacket(AdbTlsClient.CMD_STLS, 1, 0, ByteArray(0)))
+                        AdbTlsClient.readAdbPacket(rawIn)
+                        val tls = (serverCtx.socketFactory.createSocket(
+                            raw,
+                            raw.inetAddress.hostAddress,
+                            raw.port,
+                            true
+                        ) as SSLSocket).apply {
+                            useClientMode = false
+                            needClientAuth = true
+                            enabledProtocols = arrayOf("TLSv1.3")
+                            soTimeout = 5_000
+                            startHandshake()
+                        }
+                        val tlsIn = BufferedInputStream(tls.inputStream)
+                        val tlsOut = tls.outputStream
+                        AdbTlsClient.writeAdbPacket(
+                            tlsOut,
+                            AdbTlsClient.AdbPacket(
+                                AdbTlsClient.CMD_CNXN,
+                                AdbTlsClient.A_VERSION,
+                                AdbTlsClient.MAX_PAYLOAD,
+                                "device::ro.product.name=test\u0000".toByteArray(Charsets.UTF_8)
+                            )
+                        )
+                        val openPkt = AdbTlsClient.readAdbPacket(tlsIn)
+                        val remoteId = 17
+                        AdbTlsClient.writeAdbPacket(tlsOut, AdbTlsClient.AdbPacket(AdbTlsClient.CMD_OKAY, remoteId, openPkt.arg0, ByteArray(0)))
+                        AdbTlsClient.readAdbPacket(tlsIn) // stdin token
+                        val outPayload = "${AdbTlsClient.HELPER_BOUND_PREFIX}47821\n${AdbTlsClient.LAUNCH_OK_MARKER}\n"
+                            .toByteArray(Charsets.UTF_8)
+                        AdbTlsClient.writeAdbPacket(
+                            tlsOut,
+                            AdbTlsClient.AdbPacket(
+                                AdbTlsClient.CMD_WRTE,
+                                remoteId,
+                                openPkt.arg0,
+                                AdbTlsClient.encodeShellV2Frame(1, outPayload)
+                            )
+                        )
+                        // Immediately close TLS & TCP sockets before client writes CMD_OKAY / CMD_CLSE
+                        runCatching { tls.close() }
+                        runCatching { raw.close() }
+                    }
+                }
+
+                val res = AdbTlsClient().launchDirectHelper(
+                    host = "127.0.0.1",
+                    port = serverSocket.localPort,
+                    identity = clientIdentity,
+                    appPackage = UsbAdbActivationHelper.APP_PACKAGE,
+                    helperClass = UsbAdbActivationHelper.HELPER_ENTRY_CLASS,
+                    processTag = UsbAdbActivationHelper.HELPER_PROCESS_TAG,
+                    ipcPort = 47821,
+                    sessionToken = "post-launch-close-token",
+                    timeoutMs = 5_000
+                )
+                serverFut.get(5, TimeUnit.SECONDS)
+                serverSocket.close()
+
+                assertTrue(
+                    "Best-effort CMD_OKAY/CMD_CLSE teardown after LAUNCH_OK_MARKER must not fail launch, got $res",
+                    res is AdbLaunchResult.Launched
+                )
+                assertEquals(47821, (res as AdbLaunchResult.Launched).boundPort)
+            }
+        } finally {
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers for loopback TLS 1.3 pairing server
     // -------------------------------------------------------------------------
 
-    private fun buildServerSslContext(identity: AdbKeyStore.AdbIdentity): SSLContext {
+    private fun buildServerSslContext(identity: AdbKeyStore.AdbIdentity): SSLContext =
+        buildServerSslContextWithIssuers(identity, acceptedIssuersList = emptyArray(), rejectClientCert = false)
+
+    private fun buildServerSslContextWithIssuers(
+        identity: AdbKeyStore.AdbIdentity,
+        acceptedIssuersList: Array<X509Certificate>,
+        rejectClientCert: Boolean
+    ): SSLContext {
         val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
             load(null, null)
             setKeyEntry("server", identity.keyPair.private, charArrayOf(), arrayOf(identity.certificate))
@@ -1210,13 +1599,17 @@ class WirelessPairingAndShizukuTest {
         val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
             init(ks, charArrayOf())
         }
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+        val trustManager = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                if (rejectClientCert) {
+                    throw java.security.cert.CertificateException("Client certificate not authorized in adb_keys")
+                }
+            }
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun getAcceptedIssuers(): Array<X509Certificate> = acceptedIssuersList
         })
         return SSLContext.getInstance("TLSv1.3").apply {
-            init(kmf.keyManagers, trustAll, SecureRandom())
+            init(kmf.keyManagers, trustManager, SecureRandom())
         }
     }
 

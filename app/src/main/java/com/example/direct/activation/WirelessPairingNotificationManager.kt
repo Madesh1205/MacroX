@@ -67,11 +67,9 @@ class WirelessPairingNotificationManager(private val context: Context) {
         return postNotification(notification)
     }
 
-    fun showProgressNotification(message: String) {
-        if (!canPostNotifications()) return
+    fun buildProgressNotification(message: String): Notification {
         ensureChannel()
-
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+        return NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_macrox_logo_small)
             .setContentTitle("MacroX Wireless Pairing")
             .setContentText(message)
@@ -80,9 +78,17 @@ class WirelessPairingNotificationManager(private val context: Context) {
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(buildOpenActivationIntent())
+            .addAction(
+                R.drawable.ic_macrox_logo_small,
+                "Cancel",
+                buildDismissIntent()
+            )
             .build()
+    }
 
-        postNotification(notification)
+    fun showProgressNotification(message: String) {
+        if (!canPostNotifications()) return
+        postNotification(buildProgressNotification(message))
     }
 
     fun showResultNotification(

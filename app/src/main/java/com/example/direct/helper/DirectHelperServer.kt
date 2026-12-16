@@ -4,20 +4,27 @@ import com.example.direct.DirectCapabilities
 import com.example.direct.DirectTouchEventFrame
 import com.example.direct.capture.MultiDeviceTouchParser
 import com.example.direct.capture.TouchAxisCalibration
+import com.example.direct.protocol.BoundedLineResult
 import com.example.direct.protocol.DirectIpcCommand
 import com.example.direct.protocol.DirectIpcProtocol
 import com.example.direct.protocol.DirectParseResult
-import java.io.BufferedReader
+import java.io.BufferedInputStream
 import java.io.BufferedWriter
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
-import java.util.concurrent.Executors
+import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -46,12 +53,17 @@ interface RawTouchStreamSource {
  *
  * Security & reliability guarantees:
  * 1. Binds strictly to 127.0.0.1 (loopback) with SO_REUSEADDR and rejects non-loopback peers.
- * 2. Requires constant-time 256-bit session token verification on every request.
- * 3. Enforces [DirectIpcCommand] strict allowlist — zero shell execution endpoints.
- * 4. Only the client actively performing an INJECT_GESTURE cancels active pointers on disconnect
+ * 2. Requires constant-time 256-bit session token verification on every request with bounded
+ *    pre-auth read timeouts and auth-failure rate limiting.
+ * 3. Uses a bounded worker pool & queue with safe `SERVER_BUSY` overload rejection (never
+ *    spawns unbounded threads via `newCachedThreadPool`).
+ * 4. Reads frames through [DirectIpcProtocol.readBoundedLine] so unauthenticated peers cannot
+ *    exhaust memory with unbounded newline-less streams.
+ * 5. Enforces [DirectIpcCommand] strict allowlist — zero shell execution endpoints.
+ * 6. Only the client actively performing an INJECT_GESTURE cancels active pointers on disconnect
  *    (read-only PING / GET_STATUS / heartbeat clients NEVER abort in-flight gestures).
- * 5. Supports live UPDATE_DISPLAY synchronization for mid-recording orientation/size changes.
- * 6. Strictly writes and flushes `capture_started` ACK BEFORE forwarding any `TOUCH_FRAME` events
+ * 7. Supports live UPDATE_DISPLAY synchronization for mid-recording orientation/size changes.
+ * 8. Strictly writes and flushes `capture_started` ACK BEFORE forwarding any `TOUCH_FRAME` events
  *    and guards capture teardown by socket ownership so a closing previous capture socket can
  *    never tear down a newly started capture stream.
  */
@@ -62,17 +74,40 @@ class DirectHelperServer(
     private val touchInjector: DirectTouchInjector,
     private val rawTouchSource: RawTouchStreamSource? = null,
     private val macroxRegisteredProvider: () -> Boolean = { true },
-    private val onShutdownRequested: () -> Unit = {}
+    private val onShutdownRequested: () -> Unit = {},
+    private val maxConcurrentClients: Int = DEFAULT_MAX_CONCURRENT_CLIENTS,
+    private val maxQueuedClients: Int = DEFAULT_MAX_QUEUED_CLIENTS,
+    private val preAuthTimeoutMs: Int = DEFAULT_PRE_AUTH_TIMEOUT_MS,
+    private val maxAuthFailuresPerWindow: Int = DEFAULT_MAX_AUTH_FAILURES_PER_WINDOW,
+    private val authFailureWindowMs: Long = DEFAULT_AUTH_FAILURE_WINDOW_MS
 ) {
     private val running = AtomicBoolean(false)
     private val capturing = AtomicBoolean(false)
     private val captureLifecycleLock = Any()
+    private val stopLock = Any()
     private val serverSocketRef = AtomicReference<ServerSocket?>(null)
     private val captureWriterRef = AtomicReference<BufferedWriter?>(null)
     private val captureSocketRef = AtomicReference<Socket?>(null)
     private val activeParserRef = AtomicReference<MultiDeviceTouchParser?>(null)
-    private val clientExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "macrox-direct-ipc").apply { isDaemon = true }
+    private val activeSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+    private val workerSeq = AtomicInteger(0)
+    private val authFailureLock = Any()
+    private val authFailureTimestamps = ArrayDeque<Long>()
+
+    private val boundedWorkers = maxConcurrentClients.coerceIn(1, 32)
+    private val boundedQueue = maxQueuedClients.coerceIn(1, 64)
+    private val clientExecutor = ThreadPoolExecutor(
+        minOf(4, boundedWorkers),
+        boundedWorkers,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(boundedQueue),
+        ThreadFactory { r ->
+            Thread(r, "macrox-direct-ipc-${workerSeq.incrementAndGet()}").apply { isDaemon = true }
+        },
+        ThreadPoolExecutor.AbortPolicy()
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
 
     val boundPort: Int
@@ -80,6 +115,12 @@ class DirectHelperServer(
 
     val isRunning: Boolean
         get() = running.get()
+
+    internal val isExecutorShutdown: Boolean
+        get() = clientExecutor.isShutdown
+
+    internal val activeSocketCount: Int
+        get() = activeSockets.size
 
     fun start(): Int {
         if (!running.compareAndSet(false, true)) return boundPort
@@ -95,11 +136,20 @@ class DirectHelperServer(
             while (running.get()) {
                 try {
                     val client = server.accept()
-                    if (!client.inetAddress.isLoopbackAddress) {
+                    if (!running.get() || !client.inetAddress.isLoopbackAddress) {
                         runCatching { client.close() }
+                        if (!running.get()) break
                         continue
                     }
-                    clientExecutor.execute { handleClient(client) }
+                    try {
+                        clientExecutor.execute { handleClient(client) }
+                    } catch (_: RejectedExecutionException) {
+                        if (!running.get()) {
+                            runCatching { client.close() }
+                            break
+                        }
+                        rejectBusyClient(client)
+                    }
                 } catch (_: SocketException) {
                     break
                 } catch (_: Throwable) {
@@ -114,27 +164,111 @@ class DirectHelperServer(
         return server.localPort
     }
 
+    /**
+     * Thread-safe, idempotent server shutdown.
+     *
+     * Drains [activeSockets] via its weakly-consistent [ConcurrentHashMap] iterator rather than
+     * `toList()` (which relies on `size == 1 -> iterator().next()` and throws
+     * [NoSuchElementException] when a client worker concurrently removes its socket), and ensures
+     * socket closure and [clientExecutor] termination always execute.
+     */
     fun stop() {
-        if (!running.compareAndSet(true, false)) return
-        stopCaptureInternal(expectedSocket = null)
-        touchInjector.cancelAndReleaseAllPointers()
-        runCatching { serverSocketRef.getAndSet(null)?.close() }
-        clientExecutor.shutdownNow()
+        synchronized(stopLock) {
+            val wasRunning = running.compareAndSet(true, false)
+            if (!wasRunning && serverSocketRef.get() == null && activeSockets.isEmpty() && clientExecutor.isShutdown) {
+                return
+            }
+            try {
+                runCatching { stopCaptureInternal(expectedSocket = null) }
+                runCatching { touchInjector.cancelAndReleaseAllPointers() }
+                runCatching { serverSocketRef.getAndSet(null)?.close() }
+                drainAndCloseActiveSockets()
+            } finally {
+                runCatching { clientExecutor.shutdownNow() }
+                // Second drain pass catches any socket inserted right as running transitioned to false.
+                drainAndCloseActiveSockets()
+            }
+        }
+    }
+
+    private fun drainAndCloseActiveSockets() {
+        val iterator = activeSockets.iterator()
+        while (iterator.hasNext()) {
+            val sock = iterator.next()
+            activeSockets.remove(sock)
+            runCatching { sock.close() }
+        }
+    }
+
+    private fun rejectBusyClient(socket: Socket) {
+        runCatching {
+            socket.soTimeout = 500
+            val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
+            writeLineLocked(
+                writer,
+                DirectIpcProtocol.encodeErrorResponse("SERVER_BUSY", "Direct Helper is busy; retry shortly.")
+            )
+        }
+        runCatching { socket.close() }
+    }
+
+    private fun isAuthRateLimited(nowMs: Long): Boolean = synchronized(authFailureLock) {
+        val cutoff = nowMs - authFailureWindowMs
+        while (authFailureTimestamps.isNotEmpty() && authFailureTimestamps.first() < cutoff) {
+            authFailureTimestamps.removeFirst()
+        }
+        authFailureTimestamps.size >= maxAuthFailuresPerWindow
+    }
+
+    private fun recordAuthFailure(nowMs: Long) = synchronized(authFailureLock) {
+        val cutoff = nowMs - authFailureWindowMs
+        while (authFailureTimestamps.isNotEmpty() && authFailureTimestamps.first() < cutoff) {
+            authFailureTimestamps.removeFirst()
+        }
+        authFailureTimestamps.addLast(nowMs)
     }
 
     private fun handleClient(socket: Socket) {
         var isCaptureClient = false
         var isInjectingClient = false
+        var activeClientGestureId: String? = null
+        var authenticated = false
+        activeSockets.add(socket)
+        if (!running.get()) {
+            activeSockets.remove(socket)
+            runCatching { socket.close() }
+            return
+        }
         try {
             socket.tcpNoDelay = true
-            socket.soTimeout = 10_000
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            socket.soTimeout = preAuthTimeoutMs.coerceIn(250, 10_000)
+            val input = BufferedInputStream(socket.getInputStream(), 4096)
             val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
 
             while (running.get() && !socket.isClosed) {
-                val rawLine = reader.readLine() ?: break
+                val rawLine = when (val lineRes = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
+                    BoundedLineResult.Eof -> break
+                    BoundedLineResult.TooLarge -> {
+                        writeLineLocked(
+                            writer,
+                            DirectIpcProtocol.encodeErrorResponse("FRAME_TOO_LARGE", "IPC frame exceeds 64 KB safety bound.")
+                        )
+                        break
+                    }
+                    is BoundedLineResult.Line -> lineRes.text
+                }
+                if (!authenticated && isAuthRateLimited(System.currentTimeMillis())) {
+                    writeLineLocked(
+                        writer,
+                        DirectIpcProtocol.encodeErrorResponse("RATE_LIMITED", "Too many failed authentication attempts; retry shortly.")
+                    )
+                    break
+                }
                 when (val parsed = DirectIpcProtocol.parseAndValidateRequest(rawLine)) {
                     is DirectParseResult.Rejected -> {
+                        if (!authenticated) {
+                            recordAuthFailure(System.currentTimeMillis())
+                        }
                         writeLineLocked(
                             writer,
                             DirectIpcProtocol.encodeErrorResponse(parsed.code, parsed.reason)
@@ -144,11 +278,16 @@ class DirectHelperServer(
                     is DirectParseResult.Valid -> {
                         val req = parsed.request
                         if (!DirectIpcProtocol.verifyTokenConstantTime(sessionToken, req.token)) {
+                            recordAuthFailure(System.currentTimeMillis())
                             writeLineLocked(
                                 writer,
                                 DirectIpcProtocol.encodeErrorResponse("UNAUTHORIZED", "Invalid session token.")
                             )
                             break
+                        }
+                        if (!authenticated) {
+                            authenticated = true
+                            socket.soTimeout = POST_AUTH_SO_TIMEOUT_MS
                         }
 
                         when (req.command) {
@@ -288,8 +427,9 @@ class DirectHelperServer(
                                 } else {
                                     socket.soTimeout = 65_000
                                     isInjectingClient = true
+                                    activeClientGestureId = payload.gestureId.takeIf { it.isNotBlank() }
                                     try {
-                                        when (val res = touchInjector.injectBatch(payload.strokes)) {
+                                        when (val res = touchInjector.injectBatch(payload.strokes, payload.gestureId)) {
                                             DirectInjectResult.Completed -> {
                                                 writeLineLocked(writer, DirectIpcProtocol.encodeOkResponse("completed"))
                                             }
@@ -316,12 +456,18 @@ class DirectHelperServer(
                                         }
                                     } finally {
                                         isInjectingClient = false
+                                        activeClientGestureId = null
                                     }
                                 }
                             }
 
                             DirectIpcCommand.CANCEL_INJECTION -> {
-                                touchInjector.cancelAndReleaseAllPointers()
+                                val gid = req.cancelGestureId
+                                if (gid != null) {
+                                    touchInjector.cancelGesture(gid)
+                                } else {
+                                    touchInjector.cancelAndReleaseAllPointers()
+                                }
                                 writeLineLocked(writer, DirectIpcProtocol.encodeOkResponse("cancelled"))
                             }
 
@@ -349,8 +495,14 @@ class DirectHelperServer(
             // Read-only clients (PING / GET_STATUS / heartbeat / UPDATE_DISPLAY) must NEVER
             // interrupt an active gesture belonging to another client connection.
             if (isInjectingClient && touchInjector.activePointerCount > 0) {
-                touchInjector.cancelAndReleaseAllPointers()
+                val droppedGid = activeClientGestureId
+                if (!droppedGid.isNullOrBlank()) {
+                    touchInjector.cancelGesture(droppedGid)
+                } else {
+                    touchInjector.cancelAndReleaseAllPointers()
+                }
             }
+            activeSockets.remove(socket)
             runCatching { socket.close() }
         }
     }
@@ -412,5 +564,14 @@ class DirectHelperServer(
             writer.newLine()
             writer.flush()
         }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_CONCURRENT_CLIENTS = 8
+        const val DEFAULT_MAX_QUEUED_CLIENTS = 8
+        const val DEFAULT_PRE_AUTH_TIMEOUT_MS = 2_000
+        const val POST_AUTH_SO_TIMEOUT_MS = 10_000
+        const val DEFAULT_MAX_AUTH_FAILURES_PER_WINDOW = 30
+        const val DEFAULT_AUTH_FAILURE_WINDOW_MS = 10_000L
     }
 }

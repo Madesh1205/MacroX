@@ -11,8 +11,18 @@ import com.example.direct.RecordingRouter
 import com.example.playback.AccessibilityGestureBatchDispatcher
 import com.example.playback.PlaybackEngine
 import com.example.recording.RecordingEngine
+import androidx.work.WorkManager
 import com.example.repository.MacroRepository
 import com.example.repository.SettingsRepository
+import com.example.update.AndroidApkInstaller
+import com.example.update.ApkIntegrityVerifier
+import com.example.update.AppUpdateCoordinator
+import com.example.update.GitHubReleaseUpdateProvider
+import com.example.update.OkHttpUpdateHttpClient
+import com.example.update.PlayStoreUpdateProvider
+import com.example.update.UpdateDistributionChannel
+import com.example.update.UpdatePreferencesStore
+import com.example.update.UpdateProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +30,9 @@ import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+
+    /** Process-scoped I/O scope for bounded cleanup tasks that must survive Service.onDestroy(). */
+    val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     var preferDirectModeCached: Boolean = true
@@ -30,7 +43,8 @@ class AppContainer(context: Context) {
     val database: AppDatabase = AppDatabase.getInstance(appContext)
     val macroRepository: MacroRepository = MacroRepository(
         macroDao = database.macroDao(),
-        floatingButtonDao = database.floatingButtonDao()
+        floatingButtonDao = database.floatingButtonDao(),
+        database = database
     )
     val settingsRepository: SettingsRepository = SettingsRepository(appContext)
     val directCoordinator: DirectEngineCoordinator = DirectEngineCoordinator(
@@ -53,6 +67,29 @@ class AppContainer(context: Context) {
         onMacroPlayed = { macroId -> macroRepository.markPlayed(macroId) },
         dispatcher = playbackRouter
     )
+
+    val updateCoordinator: AppUpdateCoordinator by lazy {
+        val channel = UpdateDistributionChannel.fromBuildConfig(BuildConfig.UPDATE_DISTRIBUTION_CHANNEL)
+        val provider: UpdateProvider = when (channel) {
+            UpdateDistributionChannel.GITHUB_DIRECT -> GitHubReleaseUpdateProvider(
+                repository = BuildConfig.GITHUB_UPDATE_REPO,
+                expectedPackageId = BuildConfig.APPLICATION_ID,
+                httpClient = OkHttpUpdateHttpClient(),
+            )
+            UpdateDistributionChannel.GOOGLE_PLAY -> PlayStoreUpdateProvider()
+        }
+        AppUpdateCoordinator(
+            context = appContext,
+            updateProvider = provider,
+            preferencesStore = UpdatePreferencesStore(appContext),
+            verifier = ApkIntegrityVerifier(appContext, BuildConfig.APPLICATION_ID),
+            installer = AndroidApkInstaller(appContext),
+            workManager = WorkManager.getInstance(appContext),
+            installedVersionCode = BuildConfig.VERSION_CODE,
+            installedVersionName = BuildConfig.VERSION_NAME,
+            expectedPackageId = BuildConfig.APPLICATION_ID,
+        )
+    }
 }
 
 class GameMacroApplication : Application() {

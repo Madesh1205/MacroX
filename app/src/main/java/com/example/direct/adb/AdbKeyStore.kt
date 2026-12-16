@@ -5,12 +5,13 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.math.BigInteger
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
-import java.security.KeyStore
+import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
@@ -20,7 +21,8 @@ import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import javax.net.ssl.KeyManager
-import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.X509ExtendedKeyManager
 
 /**
  * Persists MacroX's device-local 2048-bit RSA identity for Android 11+ Wireless Debugging
@@ -35,18 +37,60 @@ class AdbKeyStore(
     private val storageDir: File,
     private val keyLabel: String = "macrox@android"
 ) {
-    private val privateKeyFile = File(storageDir, "adb_identity.pk8")
-    private val publicKeyFile = File(storageDir, "adb_identity.pub")
-    private val certFile = File(storageDir, "adb_identity.cer")
-    private val pairedFlagFile = File(storageDir, "adb_paired.flag")
+    private val privateKeyFile = File(storageDir, PRIVATE_KEY_FILENAME)
+    private val publicKeyFile = File(storageDir, PUBLIC_KEY_FILENAME)
+    private val certFile = File(storageDir, CERT_FILENAME)
+    private val pairedFlagFile = File(storageDir, PAIRED_FLAG_FILENAME)
 
     @Synchronized
     fun hasPairedSuccessfully(): Boolean = pairedFlagFile.exists() && privateKeyFile.exists() && certFile.exists()
 
+    /**
+     * Migrates any pre-existing Wireless ADB identity from legacy backup-eligible `filesDir/adb`
+     * into `noBackupFilesDir/adb`, tightens POSIX permissions to owner-only, and deletes the
+     * legacy plaintext copies so existing paired devices keep working without re-pairing.
+     */
+    @Synchronized
+    fun migrateFromLegacyDirIfNeeded(legacyDir: File): Boolean {
+        if (legacyDir.canonicalPath == storageDir.canonicalPath) return false
+        if (!legacyDir.exists() || !legacyDir.isDirectory) return false
+
+        val legacyPriv = File(legacyDir, PRIVATE_KEY_FILENAME)
+        val legacyPub = File(legacyDir, PUBLIC_KEY_FILENAME)
+        val legacyCert = File(legacyDir, CERT_FILENAME)
+        val legacyPaired = File(legacyDir, PAIRED_FLAG_FILENAME)
+
+        val hasDestinationIdentity = privateKeyFile.exists() && publicKeyFile.exists() && certFile.exists()
+        var migrated = false
+
+        if (!hasDestinationIdentity && legacyPriv.exists() && legacyPub.exists() && legacyCert.exists()) {
+            ensureSecureStorageDir()
+            writeSecureBytes(privateKeyFile, legacyPriv.readBytes())
+            writeSecureBytes(publicKeyFile, legacyPub.readBytes())
+            writeSecureBytes(certFile, legacyCert.readBytes())
+            if (legacyPaired.exists()) {
+                writeSecureText(pairedFlagFile, "paired")
+            }
+            migrated = true
+        }
+
+        // Always scrub legacy plaintext copies once destination exists (or if migration succeeded)
+        if (hasDestinationIdentity || migrated) {
+            secureDeleteFile(legacyPriv)
+            secureDeleteFile(legacyPub)
+            secureDeleteFile(legacyCert)
+            secureDeleteFile(legacyPaired)
+            if (legacyDir.listFiles().isNullOrEmpty()) {
+                runCatching { legacyDir.delete() }
+            }
+        }
+        return migrated
+    }
+
     @Synchronized
     fun markPairedSuccessfully() {
-        storageDir.mkdirs()
-        pairedFlagFile.writeText("paired", Charsets.UTF_8)
+        ensureSecureStorageDir()
+        writeSecureText(pairedFlagFile, "paired")
     }
 
     @Synchronized
@@ -58,7 +102,12 @@ class AdbKeyStore(
     fun getOrCreateIdentity(): AdbIdentity {
         if (privateKeyFile.exists() && publicKeyFile.exists() && certFile.exists()) {
             val loaded = runCatching { loadExistingIdentity() }.getOrNull()
-            if (loaded != null) return loaded
+            if (loaded != null) {
+                restrictFilePermissions(privateKeyFile)
+                restrictFilePermissions(publicKeyFile)
+                restrictFilePermissions(certFile)
+                return loaded
+            }
         }
         return generateAndPersistIdentity()
     }
@@ -75,7 +124,7 @@ class AdbKeyStore(
     }
 
     private fun generateAndPersistIdentity(): AdbIdentity {
-        storageDir.mkdirs()
+        ensureSecureStorageDir()
         val kpg = KeyPairGenerator.getInstance("RSA")
         kpg.initialize(2048, SecureRandom())
         val pair = kpg.generateKeyPair()
@@ -83,9 +132,9 @@ class AdbKeyStore(
         val cf = CertificateFactory.getInstance("X.509")
         val cert = ByteArrayInputStream(certDer).use { cf.generateCertificate(it) as X509Certificate }
 
-        privateKeyFile.writeBytes(pair.private.encoded)
-        publicKeyFile.writeBytes(pair.public.encoded)
-        certFile.writeBytes(certDer)
+        writeSecureBytes(privateKeyFile, pair.private.encoded)
+        writeSecureBytes(publicKeyFile, pair.public.encoded)
+        writeSecureBytes(certFile, certDer)
         // A freshly generated identity is not yet paired with adbd
         runCatching { pairedFlagFile.delete() }
 
@@ -93,19 +142,125 @@ class AdbKeyStore(
         return AdbIdentity(pair, cert, adbPub)
     }
 
+    private fun ensureSecureStorageDir() {
+        storageDir.mkdirs()
+        runCatching {
+            storageDir.setReadable(false, false)
+            storageDir.setWritable(false, false)
+            storageDir.setExecutable(false, false)
+            storageDir.setReadable(true, true)
+            storageDir.setWritable(true, true)
+            storageDir.setExecutable(true, true)
+        }
+    }
+
+    private fun writeSecureBytes(target: File, data: ByteArray) {
+        target.writeBytes(data)
+        restrictFilePermissions(target)
+    }
+
+    private fun writeSecureText(target: File, text: String) {
+        target.writeText(text, Charsets.UTF_8)
+        restrictFilePermissions(target)
+    }
+
+    private fun restrictFilePermissions(target: File) {
+        runCatching {
+            target.setReadable(false, false)
+            target.setWritable(false, false)
+            target.setExecutable(false, false)
+            target.setReadable(true, true)
+            target.setWritable(true, true)
+        }
+    }
+
+    private fun secureDeleteFile(file: File) {
+        if (!file.exists()) return
+        runCatching {
+            val len = file.length().coerceIn(0L, 65_536L).toInt()
+            if (len > 0) {
+                file.writeBytes(ByteArray(len))
+            }
+            file.delete()
+        }
+    }
+
     data class AdbIdentity(
         val keyPair: KeyPair,
         val certificate: X509Certificate,
         val adbPublicKeyLine: String
     ) {
+        /**
+         * Returns an explicit [X509ExtendedKeyManager] that always presents MacroX's RSA client
+         * certificate for TLS 1.3 mutual authentication with Android `adbd`.
+         *
+         * Android's default `KeyManagerFactory` (`Conscrypt KeyManagerImpl` backed by `BKS`) can
+         * silently drop self-signed entries or reject `CertificateRequest` issuer lists, causing
+         * Conscrypt to send an empty client certificate and `adbd` to abort with
+         * `TLSV1_ALERT_CERTIFICATE_REQUIRED`.
+         */
         fun buildKeyManagers(): Array<KeyManager> {
-            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-                load(null, null)
-                setKeyEntry("adbkey", keyPair.private, charArrayOf(), arrayOf(certificate))
+            val certChain = arrayOf(certificate)
+            val privateKey = keyPair.private
+            val manager = object : X509ExtendedKeyManager() {
+                private fun supportsRsa(keyTypes: Array<out String>?): Boolean {
+                    if (keyTypes.isNullOrEmpty()) return true
+                    return keyTypes.any { it.contains("RSA", ignoreCase = true) }
+                }
+
+                override fun getClientAliases(
+                    keyType: String?,
+                    issuers: Array<out Principal>?
+                ): Array<String>? {
+                    return if (keyType.isNullOrBlank() || keyType.contains("RSA", ignoreCase = true)) {
+                        arrayOf(ADB_KEY_ALIAS)
+                    } else {
+                        null
+                    }
+                }
+
+                override fun chooseClientAlias(
+                    keyType: Array<out String>?,
+                    issuers: Array<out Principal>?,
+                    socket: Socket?
+                ): String? {
+                    return if (supportsRsa(keyType)) ADB_KEY_ALIAS else null
+                }
+
+                override fun chooseEngineClientAlias(
+                    keyType: Array<out String>?,
+                    issuers: Array<out Principal>?,
+                    engine: SSLEngine?
+                ): String? {
+                    return if (supportsRsa(keyType)) ADB_KEY_ALIAS else null
+                }
+
+                override fun getServerAliases(
+                    keyType: String?,
+                    issuers: Array<out Principal>?
+                ): Array<String>? = null
+
+                override fun chooseServerAlias(
+                    keyType: String?,
+                    issuers: Array<out Principal>?,
+                    socket: Socket?
+                ): String? = null
+
+                override fun chooseEngineServerAlias(
+                    keyType: String?,
+                    issuers: Array<out Principal>?,
+                    engine: SSLEngine?
+                ): String? = null
+
+                override fun getCertificateChain(alias: String?): Array<X509Certificate>? {
+                    return if (alias == ADB_KEY_ALIAS) certChain.copyOf() else null
+                }
+
+                override fun getPrivateKey(alias: String?): PrivateKey? {
+                    return if (alias == ADB_KEY_ALIAS) privateKey else null
+                }
             }
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-            kmf.init(ks, charArrayOf())
-            return kmf.keyManagers
+            return arrayOf(manager)
         }
 
         fun signAdbAuthToken(tokenBytes: ByteArray): ByteArray {
@@ -120,6 +275,11 @@ class AdbKeyStore(
     }
 
     companion object {
+        const val ADB_KEY_ALIAS = "adbkey"
+        internal const val PRIVATE_KEY_FILENAME = "adb_identity.pk8"
+        internal const val PUBLIC_KEY_FILENAME = "adb_identity.pub"
+        internal const val CERT_FILENAME = "adb_identity.cer"
+        internal const val PAIRED_FLAG_FILENAME = "adb_paired.flag"
         private val SHA1_DIGEST_INFO_PREFIX = byteArrayOf(
             0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
             0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14

@@ -2,16 +2,20 @@ package com.example.direct
 
 import android.util.Log
 import com.example.accessibility.GestureDispatchOutcome
+import com.example.direct.protocol.BoundedLineResult
 import com.example.direct.protocol.DirectIpcCommand
 import com.example.direct.protocol.DirectIpcProtocol
 import com.example.direct.protocol.DirectIpcResponse
 import com.example.playback.DispatchBatch
+import com.example.playback.GesturePointBudget
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,13 +24,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
+import java.io.BufferedInputStream
 import java.io.BufferedWriter
 import java.io.File
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -59,7 +66,16 @@ class DirectEngineClient(
     @Volatile
     private var lastKnownBootId: String = ""
 
+    private class ActiveInjectCall(
+        val gestureId: String,
+        val socket: Socket,
+        val cancelledByClient: AtomicBoolean = AtomicBoolean(false)
+    )
+
     private val captureSocketRef = AtomicReference<Socket?>(null)
+    private val activeInjectCalls = ConcurrentHashMap<Long, ActiveInjectCall>()
+    private val injectCallSeq = AtomicLong(0L)
+    private val activeInjectCount = AtomicInteger(0)
     private var captureReaderJob: Job? = null
     private var heartbeatJob: Job? = null
 
@@ -74,6 +90,7 @@ class DirectEngineClient(
         heartbeatJob?.cancel()
         captureReaderJob?.cancel()
         captureSocketRef.getAndSet(null)?.let { runCatching { it.close() } }
+        abortActiveInjectSockets(gestureIdPrefix = null)
         scope.cancel()
     }
 
@@ -260,7 +277,7 @@ class DirectEngineClient(
             socket.soTimeout = 3_000
 
             val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            val input = BufferedInputStream(socket.getInputStream(), 4096)
             val req = DirectIpcProtocol.encodeStartCaptureRequest(
                 token = token,
                 displayWidth = displayWidth,
@@ -271,7 +288,10 @@ class DirectEngineClient(
             writer.newLine()
             writer.flush()
 
-            val ackLine = reader.readLine()
+            val ackLine = when (val res = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
+                is BoundedLineResult.Line -> res.text
+                else -> null
+            }
             val ack = DirectIpcProtocol.parseResponse(ackLine)
             if (ack == null || !ack.isOk) {
                 runCatching { socket.close() }
@@ -287,7 +307,15 @@ class DirectEngineClient(
                 var streamEndedCleanlyByError = false
                 try {
                     while (isActive && !socket.isClosed) {
-                        val line = reader.readLine()
+                        val line = when (val res = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
+                            is BoundedLineResult.Line -> res.text
+                            BoundedLineResult.TooLarge -> {
+                                streamEndedCleanlyByError = true
+                                onDisconnected("Oversized frame received on Direct capture stream.")
+                                break
+                            }
+                            BoundedLineResult.Eof -> null
+                        }
                         if (line == null) {
                             // H2 FIX: Unexpected EOF while socket is still registered as active capture
                             if (captureSocketRef.get() === socket) {
@@ -374,19 +402,39 @@ class DirectEngineClient(
             )
         }
 
+        val callId = injectCallSeq.incrementAndGet()
+        val socket = Socket()
+        val callEntry = ActiveInjectCall(gestureId = gestureId, socket = socket)
+        activeInjectCalls[callId] = callEntry
+        val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                callEntry.cancelledByClient.set(true)
+                runCatching { socket.close() }
+            }
+        }
+        activeInjectCount.incrementAndGet()
         _status.update { it.copy(isInjecting = true) }
         try {
-            val payload = DirectIpcProtocol.encodeInjectRequest(
-                token = token,
+            val safeBatch = GesturePointBudget.fitBatchToIpcBudget(
                 batch = batch,
+                token = token,
                 gestureId = gestureId
             )
-            val timeoutMs = (batch.batchDurationMs + 4_000L).coerceIn(4_000L, 65_000L).toInt()
+            val payload = DirectIpcProtocol.encodeInjectRequest(
+                token = token,
+                batch = safeBatch,
+                gestureId = gestureId
+            )
+            val timeoutMs = (safeBatch.batchDurationMs + 4_000L).coerceIn(4_000L, 65_000L).toInt()
             val outcome = sendOneShotRequest(
                 port = activePort,
                 payload = payload,
-                timeoutMs = timeoutMs
+                timeoutMs = timeoutMs,
+                providedSocket = socket
             )
+            if (callEntry.cancelledByClient.get() || !isActive) {
+                return@withContext GestureDispatchOutcome.Cancelled
+            }
             if (outcome.responseLine == null) {
                 // H6: If payload was already transmitted over loopback before the socket dropped,
                 // the helper may have already dispatched ACTION_DOWN -> mark partiallyDispatched=true
@@ -429,30 +477,61 @@ class DirectEngineClient(
                     )
                 }
             }
+        } catch (ce: CancellationException) {
+            callEntry.cancelledByClient.set(true)
+            runCatching { socket.close() }
+            throw ce
         } catch (e: Throwable) {
+            if (callEntry.cancelledByClient.get() || !isActive) {
+                return@withContext GestureDispatchOutcome.Cancelled
+            }
             handleUnexpectedDisconnect("Direct injection error: ${e.message}")
             GestureDispatchOutcome.Failed(
                 reason = e.message ?: "Direct injection failed.",
                 partiallyDispatched = true
             )
         } finally {
-            _status.update { it.copy(isInjecting = false) }
+            cancelHook?.dispose()
+            activeInjectCalls.remove(callId)
+            runCatching { socket.close() }
+            val remaining = activeInjectCount.decrementAndGet().coerceAtLeast(0)
+            if (remaining == 0) {
+                _status.update { it.copy(isInjecting = false) }
+            }
         }
     }
 
-    override suspend fun cancelPlayback(): Result<Unit> = withContext(ioDispatcher) {
+    override suspend fun cancelPlayback(): Result<Unit> = cancelPlayback(gestureIdPrefix = null)
+
+    override suspend fun cancelPlayback(gestureIdPrefix: String?): Result<Unit> = withContext(ioDispatcher) {
+        val normalizedPrefix = gestureIdPrefix?.trim()?.takeIf { it.isNotEmpty() }
+        abortActiveInjectSockets(normalizedPrefix)
         val token = activeToken ?: return@withContext Result.success(Unit)
         val outcome = sendOneShotRequest(
             port = activePort,
-            payload = DirectIpcProtocol.encodeSimpleRequest(DirectIpcCommand.CANCEL_INJECTION, token),
+            payload = DirectIpcProtocol.encodeCancelInjectionRequest(token, normalizedPrefix),
             timeoutMs = 1_500
         )
-        _status.update { it.copy(isInjecting = false) }
+        if (normalizedPrefix == null || activeInjectCount.get() <= 0) {
+            _status.update { it.copy(isInjecting = false) }
+        }
         val parsed = DirectIpcProtocol.parseResponse(outcome.responseLine)
         if (parsed != null && parsed.isOk) {
             Result.success(Unit)
         } else {
             Result.failure(IllegalStateException("Cancel playback not acknowledged by Direct Helper."))
+        }
+    }
+
+    private fun abortActiveInjectSockets(gestureIdPrefix: String?) {
+        for (entry in activeInjectCalls.values) {
+            val matches = gestureIdPrefix == null ||
+                entry.gestureId == gestureIdPrefix ||
+                entry.gestureId.startsWith(gestureIdPrefix)
+            if (matches) {
+                entry.cancelledByClient.set(true)
+                runCatching { entry.socket.close() }
+            }
         }
     }
 
@@ -520,20 +599,30 @@ class DirectEngineClient(
         val errorDetail: String? = null
     )
 
-    private fun sendOneShotRequest(port: Int, payload: String, timeoutMs: Int): OneShotResult {
+    private fun sendOneShotRequest(
+        port: Int,
+        payload: String,
+        timeoutMs: Int,
+        providedSocket: Socket? = null
+    ): OneShotResult {
         var requestSent = false
         return try {
-            Socket().use { socket ->
-                socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress("127.0.0.1", port), minOf(timeoutMs, 3_000))
-                socket.soTimeout = timeoutMs
-                val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
-                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            val socket = providedSocket ?: Socket()
+            socket.use { s ->
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress("127.0.0.1", port), minOf(timeoutMs, 3_000))
+                s.soTimeout = timeoutMs
+                val writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+                val input = BufferedInputStream(s.getInputStream(), 4096)
                 writer.write(payload)
                 writer.newLine()
                 writer.flush()
                 requestSent = true
-                OneShotResult(requestSent = true, responseLine = reader.readLine())
+                val responseLine = when (val res = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
+                    is BoundedLineResult.Line -> res.text
+                    else -> null
+                }
+                OneShotResult(requestSent = true, responseLine = responseLine)
             }
         } catch (t: Throwable) {
             val msg = t.message?.takeIf { it.isNotBlank() }?.let { "${t.javaClass.simpleName}: $it" }

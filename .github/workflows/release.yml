@@ -589,6 +589,25 @@ jobs:
           PY
           echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
 
+      - name: Generate in-app update manifest (macrox-update-manifest.json)
+        id: manifest
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          set -euo pipefail
+          MANIFEST_FILE="${RUNNER_TEMP}/macrox-update-manifest.json"
+          python3 .github/scripts/generate_update_manifest.py \
+            --repository "${GITHUB_REPOSITORY}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --version-name "${{ steps.artifact.outputs.apk_version_name }}" \
+            --version-code "${{ steps.artifact.outputs.apk_version_code }}" \
+            --apk-name "${{ steps.artifact.outputs.apk_name }}" \
+            --apk-size "${{ steps.artifact.outputs.apk_size }}" \
+            --sha256 "${{ steps.artifact.outputs.apk_sha256 }}" \
+            --notes-file "${{ steps.notes.outputs.notes_file }}" \
+            --package-id "com.aistudio.gamemacro.kqvnpx" \
+            --output "$MANIFEST_FILE" \
+            --github-output "$GITHUB_OUTPUT"
+
       - name: Create annotated Git tag & publish stable GitHub Release
         if: steps.meta.outputs.should_release == 'true'
         env:
@@ -622,6 +641,7 @@ jobs:
 
           gh release create "$TAG_NAME" \
             "${{ steps.artifact.outputs.apk_path }}" \
+            "${{ steps.manifest.outputs.manifest_path }}" \
             --title "MacroX v${VERSION}" \
             --notes-file "${{ steps.notes.outputs.notes_file }}" \
             --verify-tag
@@ -652,6 +672,7 @@ jobs:
             fi
             rm -f "${RUNNER_TEMP}"/MacroX-v*-release.apk \
               "${RUNNER_TEMP}/RELEASE_NOTES.md" \
+              "${RUNNER_TEMP}/macrox-update-manifest.json" \
               "${RUNNER_TEMP}/existing-releases.json" \
               "${RUNNER_TEMP}/CheckSigningKey.java"
             rm -rf "${RUNNER_TEMP}/macrox-logs"

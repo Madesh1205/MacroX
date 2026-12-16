@@ -32,7 +32,8 @@ class HoldTriggerTouchController(
     private val onDragMove: (dx: Int, dy: Int) -> Unit = { _, _ -> },
     private val onDragFinished: () -> Unit = {},
     private val onVisualHoldChanged: (isHolding: Boolean) -> Unit = {},
-    private val shouldIgnoreActionCancelWhileHolding: () -> Boolean = { false }
+    private val shouldIgnoreActionCancelWhileHolding: () -> Boolean = { false },
+    private val onPressDown: () -> Unit = {}
 ) {
     private var startX: Float = 0f
     private var startY: Float = 0f
@@ -55,6 +56,7 @@ class HoldTriggerTouchController(
         isPressed = true
         isDragging = false
         holdModeCapturedOnDown = isHoldModeEnabled()
+        onPressDown()
 
         if (holdModeCapturedOnDown) {
             if (holdStartDelayMs <= 0L) {
