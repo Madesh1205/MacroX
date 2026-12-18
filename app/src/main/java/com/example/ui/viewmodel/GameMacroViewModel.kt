@@ -9,8 +9,10 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.GameMacroApplication
 import com.example.accessibility.AccessibilityServiceBridge
+import com.example.direct.ActivePlaybackBackend
 import com.example.direct.ActiveRecordingPipeline
 import com.example.direct.DirectConnectResult
 import com.example.direct.DirectEngineStatus
@@ -18,6 +20,8 @@ import com.example.direct.activation.ShizukuStatusSnapshot
 import com.example.direct.activation.WirelessAdbDiscoveryState
 import com.example.model.AppSettings
 import com.example.model.FloatingButtonConfig
+import com.example.model.FloatingButtonTriggerMode
+import com.example.model.GameProfile
 import com.example.model.MacroData
 import com.example.model.MacroJsonSerializer
 import com.example.model.MacroSortOption
@@ -25,6 +29,8 @@ import com.example.model.RecordingMode
 import com.example.model.RepeatMode
 import com.example.overlay.AutoButtonPlacementPlanner
 import com.example.overlay.FloatingOverlayService
+import com.example.overlay.OverlayLayoutSafety
+import com.example.overlay.OverlayOverlapReport
 import com.example.overlay.OverlayServiceState
 import com.example.overlay.ScreenBox
 import com.example.permissions.DeviceCompatibilityReport
@@ -33,7 +39,9 @@ import com.example.permissions.PermissionsManager
 import com.example.playback.ActiveMacroPlayback
 import com.example.playback.PlaybackState
 import com.example.recording.RecordingSessionState
+import com.example.repository.ProcessRecoveryNotice
 import com.example.update.UpdateUiState
+import com.example.util.MacroFormatters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,10 +51,32 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+data class DiagnosticsSnapshot(
+    val appVersionLabel: String,
+    val androidVersionLabel: String,
+    val apiLevel: Int,
+    val deviceModel: String,
+    val overlayGranted: Boolean,
+    val accessibilityEnabledInSettings: Boolean,
+    val accessibilityConnected: Boolean,
+    val notificationsGranted: Boolean,
+    val directStatus: DirectEngineStatus,
+    val activePlaybackEngineLabel: String,
+    val activeMacroCount: Int,
+    val pausedMacroCount: Int,
+    val isMacroOverlayActive: Boolean,
+    val isRecordingOverlayActive: Boolean,
+    val recordingStatusLabel: String,
+    val lastPlaybackError: String?,
+    val lastUpdateError: String?,
+    val activeProfileName: String?,
+    val maxSimultaneousStrokes: Int,
+    val maxGestureDurationMs: Long
+)
 
 class GameMacroViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -62,6 +92,8 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     private val updateCoordinator = container.updateCoordinator
 
     val compatibilityReport: DeviceCompatibilityReport = PermissionsManager.getCompatibilityReport()
+    val displayDensity: Float
+        get() = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
 
     private val _permissionStatus = MutableStateFlow(PermissionsManager.getPermissionStatus(appContext))
     val permissionStatus: StateFlow<PermissionStatus> = _permissionStatus.asStateFlow()
@@ -90,8 +122,15 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         initialValue = emptyList()
     )
 
+    val gameProfiles: StateFlow<List<GameProfile>> = macroRepository.allGameProfiles.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
     val playbackState: StateFlow<PlaybackState> = playbackEngine.state
     val activePlaybacks: StateFlow<Map<Long, ActiveMacroPlayback>> = playbackEngine.activePlaybacks
+    val lastPlaybackError: StateFlow<String?> = playbackEngine.lastErrorMessage
     val recordingState: StateFlow<RecordingSessionState> = recordingEngine.state
     val isMacroOverlayActive: StateFlow<Boolean> = OverlayServiceState.isMacroOverlayActive
     val isRecordingOverlayActive: StateFlow<Boolean> = OverlayServiceState.isRecordingOverlayActive
@@ -99,6 +138,93 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     val shizukuStatus: StateFlow<ShizukuStatusSnapshot> = directCoordinator.shizukuStatus
     val wirelessDiscoveryState: StateFlow<WirelessAdbDiscoveryState> = directCoordinator.wirelessDiscoveryState
     val updateUiState: StateFlow<UpdateUiState> = updateCoordinator.uiState
+    val processRecoveryNotice: StateFlow<ProcessRecoveryNotice?> = container.processRecoveryNotice
+
+    val overlapReport: StateFlow<OverlayOverlapReport> = combine(
+        floatingButtons,
+        settings
+    ) { buttons, cfg ->
+        val (w, h) = currentScreenSize()
+        OverlayLayoutSafety.detectLayoutOverlaps(
+            buttons = buttons,
+            settings = cfg,
+            screenWidthPx = w,
+            screenHeightPx = h,
+            density = displayDensity
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = OverlayLayoutSafety.detectLayoutOverlaps(emptyList(), AppSettings())
+    )
+
+    val diagnosticsSnapshot: StateFlow<DiagnosticsSnapshot> = combine(
+        combine(permissionStatus, directStatus, activePlaybacks) { perms, direct, active ->
+            Triple(perms, direct, active)
+        },
+        combine(isMacroOverlayActive, isRecordingOverlayActive, recordingState) { macroOv, recOv, recState ->
+            Triple(macroOv, recOv, recState)
+        },
+        combine(lastPlaybackError, updateUiState, gameProfiles) { pbErr, upd, profiles ->
+            Triple(pbErr, upd, profiles)
+        }
+    ) { (perms, direct, active), (macroOv, recOv, recState), (pbErr, upd, profiles) ->
+        val engineLabel = when {
+            playbackRouter.activeBackend() == ActivePlaybackBackend.DIRECT_INJECTION ->
+                "Direct Mode (${direct.channel.label})"
+            perms.isPlaybackReady -> "Accessibility Gesture Engine"
+            else -> "Unavailable (enable Accessibility or Direct Mode)"
+        }
+        val activeProfile = profiles.firstOrNull { it.isActive }?.name
+        val pausedCount = active.values.count { it.isPaused }
+        DiagnosticsSnapshot(
+            appVersionLabel = "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+            androidVersionLabel = compatibilityReport.androidVersionLabel,
+            apiLevel = compatibilityReport.apiLevel,
+            deviceModel = compatibilityReport.deviceModel,
+            overlayGranted = perms.overlayGranted,
+            accessibilityEnabledInSettings = perms.accessibilityEnabledInSettings,
+            accessibilityConnected = perms.accessibilityServiceConnected,
+            notificationsGranted = perms.notificationsGranted,
+            directStatus = direct,
+            activePlaybackEngineLabel = engineLabel,
+            activeMacroCount = active.size,
+            pausedMacroCount = pausedCount,
+            isMacroOverlayActive = macroOv,
+            isRecordingOverlayActive = recOv,
+            recordingStatusLabel = recState.status.name,
+            lastPlaybackError = MacroFormatters.scrubDiagnosticsText(pbErr),
+            lastUpdateError = MacroFormatters.scrubDiagnosticsText(upd.errorMessage),
+            activeProfileName = activeProfile,
+            maxSimultaneousStrokes = compatibilityReport.maxSimultaneousStrokes,
+            maxGestureDurationMs = compatibilityReport.maxGestureDurationMs
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = DiagnosticsSnapshot(
+            appVersionLabel = "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+            androidVersionLabel = compatibilityReport.androidVersionLabel,
+            apiLevel = compatibilityReport.apiLevel,
+            deviceModel = compatibilityReport.deviceModel,
+            overlayGranted = _permissionStatus.value.overlayGranted,
+            accessibilityEnabledInSettings = _permissionStatus.value.accessibilityEnabledInSettings,
+            accessibilityConnected = _permissionStatus.value.accessibilityServiceConnected,
+            notificationsGranted = _permissionStatus.value.notificationsGranted,
+            directStatus = directStatus.value,
+            activePlaybackEngineLabel = "Checking…",
+            activeMacroCount = 0,
+            pausedMacroCount = 0,
+            isMacroOverlayActive = false,
+            isRecordingOverlayActive = false,
+            recordingStatusLabel = "IDLE",
+            lastPlaybackError = null,
+            lastUpdateError = null,
+            activeProfileName = null,
+            maxSimultaneousStrokes = compatibilityReport.maxSimultaneousStrokes,
+            maxGestureDurationMs = compatibilityReport.maxGestureDurationMs
+        )
+    )
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -121,6 +247,8 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         }
         when (sort) {
             MacroSortOption.RECENT -> matching.sortedByDescending { it.updatedAt }
+            MacroSortOption.RECENTLY_USED -> matching.sortedByDescending { it.lastPlayedAt ?: it.updatedAt }
+            MacroSortOption.CREATED -> matching.sortedByDescending { it.createdAt }
             MacroSortOption.NAME -> matching.sortedBy { it.name.lowercase() }
             MacroSortOption.DURATION -> matching.sortedByDescending { it.totalDurationMs }
             MacroSortOption.GESTURE_COUNT -> matching.sortedByDescending { it.strokes.size }
@@ -344,6 +472,20 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun deleteMacros(ids: Collection<Long>) {
+        val targetIds = ids.filter { it > 0L }.distinct()
+        if (targetIds.isEmpty()) return
+        viewModelScope.launch {
+            targetIds.forEach { id ->
+                if (playbackEngine.isPlayingMacro(id)) {
+                    playbackEngine.stopMacro(id)
+                }
+            }
+            val deleted = macroRepository.deleteMacros(targetIds)
+            emitMessage("Deleted ${MacroFormatters.formatMacroCount(deleted)}.")
+        }
+    }
+
     fun playMacro(
         macro: MacroData,
         speedOverride: Float? = null,
@@ -367,12 +509,38 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    fun stopMacro(macroId: Long) {
+        playbackEngine.stopMacro(macroId)
+    }
+
+    fun pauseMacro(macroId: Long) {
+        playbackEngine.pauseMacro(macroId)
+    }
+
+    fun resumeMacro(macroId: Long) {
+        playbackEngine.resumeMacro(macroId)
+    }
+
+    fun pauseAllPlayback() {
+        playbackEngine.pauseAll()
+    }
+
+    fun resumeAllPlayback() {
+        playbackEngine.resumeAll()
+    }
+
     fun stopAllPlayback() {
         playbackEngine.stopAll()
         emitMessage("Stopped all macro playback.")
     }
 
     fun dismissPlaybackError() {
+        playbackEngine.clearMessageState()
+        container.dismissProcessRecoveryNotice()
+    }
+
+    fun dismissProcessRecoveryNotice() {
+        container.dismissProcessRecoveryNotice()
         playbackEngine.clearMessageState()
     }
 
@@ -406,17 +574,39 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
     fun addFloatingButton() {
         viewModelScope.launch {
             val cfg = settings.value
-            val existingCount = floatingButtons.value.size
+            val existingButtons = macroRepository.getAllFloatingButtonsOnce()
+            val (w, h) = currentScreenSize()
+            val density = displayDensity
+            val btnSizePx = (cfg.defaultButtonSizeDp.coerceIn(48, 88) * density).toInt()
+            val dockBox = OverlayLayoutSafety.estimateDockBox(
+                settings = cfg,
+                screenWidthPx = w,
+                screenHeightPx = h,
+                density = density
+            )
+            val (safeX, safeY) = AutoButtonPlacementPlanner.planCoordinatesAvoidingBoxes(
+                existingButtons = existingButtons,
+                settings = cfg,
+                screenWidthPx = w,
+                screenHeightPx = h,
+                buttonSizePx = btnSizePx,
+                dockBox = dockBox,
+                safeMarginPx = (18 * density).toInt().coerceAtLeast(16),
+                topSafeInsetPx = (96 * density).toInt().coerceAtLeast(96),
+                bottomSafeInsetPx = (96 * density).toInt().coerceAtLeast(96),
+                buttonGapPx = (16 * density).toInt().coerceAtLeast(14)
+            )
             val firstMacroId = allMacros.value.firstOrNull()?.id
             val newBtn = FloatingButtonConfig(
                 macroId = firstMacroId,
-                label = "M${existingCount + 1}",
+                label = "M${existingButtons.size + 1}",
                 colorArgb = cfg.defaultButtonColorArgb,
-                sizeDp = cfg.defaultButtonSizeDp,
-                alpha = cfg.defaultButtonAlpha,
-                posX = 48 + (existingCount % 3) * 140,
-                posY = 260 + (existingCount / 3) * 160,
-                isEnabled = true
+                sizeDp = cfg.defaultButtonSizeDp.coerceIn(48, 88),
+                alpha = cfg.defaultButtonAlpha.coerceIn(0.30f, 1.0f),
+                posX = safeX,
+                posY = safeY,
+                isEnabled = true,
+                triggerMode = FloatingButtonTriggerMode.FOLLOW_MACRO
             )
             macroRepository.saveFloatingButton(newBtn)
             emitMessage("Added floating button '${newBtn.label}'.")
@@ -438,20 +628,109 @@ class GameMacroViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun resetFloatingButtonPositions() {
         viewModelScope.launch {
-            macroRepository.resetFloatingButtonPositions()
-            emitMessage("Reset floating button positions.")
+            val (w, h) = currentScreenSize()
+            macroRepository.resetFloatingButtonPositions(
+                settings = settings.value,
+                screenWidthPx = w,
+                screenHeightPx = h,
+                density = displayDensity
+            )
+            emitMessage("Arranged floating buttons into safe spots away from dock.")
         }
     }
 
-    fun exportMacrosToUri(uri: Uri, singleMacroId: Long? = null) {
+    fun resetDockPosition() {
+        viewModelScope.launch {
+            settingsRepository.resetDockPosition()
+            emitMessage("Reset dock position to default safe zone.")
+        }
+    }
+
+    // --- Game Profiles ---
+
+    fun createGameProfileFromCurrent(name: String) {
+        val clean = name.trim().take(40)
+        if (clean.isEmpty()) {
+            emitMessage("Enter a profile name first.")
+            return
+        }
+        viewModelScope.launch {
+            val id = macroRepository.createGameProfileFromCurrentSetup(clean, settings.value)
+            macroRepository.activateGameProfile(id)?.let { activated ->
+                settingsRepository.applyProfileRuntimeSettings(
+                    speed = activated.defaultSpeed,
+                    repeatMode = activated.repeatMode,
+                    repeatCount = activated.repeatCount,
+                    turboZeroGap = activated.turboZeroGapEnabled
+                )
+            }
+            emitMessage("Saved and activated profile '$clean'.")
+        }
+    }
+
+    fun activateGameProfile(profileId: Long) {
+        viewModelScope.launch {
+            val activated = macroRepository.activateGameProfile(profileId)
+            if (activated != null) {
+                settingsRepository.applyProfileRuntimeSettings(
+                    speed = activated.defaultSpeed,
+                    repeatMode = activated.repeatMode,
+                    repeatCount = activated.repeatCount,
+                    turboZeroGap = activated.turboZeroGapEnabled
+                )
+                emitMessage("Switched to profile '${activated.name}'.")
+            }
+        }
+    }
+
+    fun syncCurrentLayoutToProfile(profileId: Long) {
+        viewModelScope.launch {
+            if (macroRepository.captureCurrentSetupIntoProfile(profileId, settings.value)) {
+                emitMessage("Updated profile with current buttons & speed settings.")
+            }
+        }
+    }
+
+    fun renameGameProfile(profileId: Long, newName: String) {
+        val clean = newName.trim().take(40)
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            if (macroRepository.renameGameProfile(profileId, clean)) {
+                emitMessage("Renamed profile to '$clean'.")
+            }
+        }
+    }
+
+    fun duplicateGameProfile(profileId: Long) {
+        viewModelScope.launch {
+            if (macroRepository.duplicateGameProfile(profileId) != null) {
+                emitMessage("Duplicated profile.")
+            }
+        }
+    }
+
+    fun deleteGameProfile(profileId: Long) {
+        viewModelScope.launch {
+            macroRepository.deleteGameProfile(profileId)
+            emitMessage("Deleted profile.")
+        }
+    }
+
+    fun currentPreviewScreenSize(): Pair<Int, Int> = currentScreenSize()
+
+    fun exportMacrosToUri(
+        uri: Uri,
+        singleMacroId: Long? = null,
+        selectedMacroIds: Set<Long>? = null
+    ) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val json = if (singleMacroId != null) {
-                        macroRepository.exportMacroJson(singleMacroId)
+                    val json = when {
+                        singleMacroId != null -> macroRepository.exportMacroJson(singleMacroId)
                             ?: throw IllegalStateException("Macro not found.")
-                    } else {
-                        macroRepository.exportAllMacrosJson()
+                        !selectedMacroIds.isNullOrEmpty() -> macroRepository.exportMacrosJson(selectedMacroIds)
+                        else -> macroRepository.exportAllMacrosJson()
                     }
                     appContext.contentResolver.openOutputStream(uri)?.use { stream ->
                         stream.write(json.toByteArray(Charsets.UTF_8))

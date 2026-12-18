@@ -41,7 +41,8 @@ class FloatingMacroButtonToggleController(
         macro: MacroData?,
         targetWidth: Int,
         targetHeight: Int,
-        turboZeroGap: Boolean
+        turboZeroGap: Boolean,
+        repeatModeOverride: com.example.model.RepeatMode? = null
     ): FloatingButtonTapOutcome {
         val wasPlayingOnDown = wasPlayingOnDownByButton.remove(buttonId) ?: false
         if (macro == null) {
@@ -57,6 +58,7 @@ class FloatingMacroButtonToggleController(
             targetWidth = targetWidth,
             targetHeight = targetHeight,
             buttonId = buttonId,
+            repeatModeOverride = repeatModeOverride,
             turboZeroGap = turboZeroGap
         )
         return if (started) FloatingButtonTapOutcome.STARTED else FloatingButtonTapOutcome.STOPPED

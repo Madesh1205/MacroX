@@ -112,6 +112,51 @@ class AutoReleaseVersionTest(unittest.TestCase):
         self.assertEqual(res["version_name"], "1.4.0")
         self.assertEqual(res["version_code"], 13)  # strictly > 12, never regresses!
 
+    def test_v140_version_13_bump_over_v138_and_subsequent_increment(self) -> None:
+        t_prev = ExistingTag(
+            tag="v1.3.8",
+            commit_sha="7" * 40,
+            annotation="MacroX v1.3.8\n\nMacroX-Version-Code: 12\nMacroX-Version-Name: 1.3.8\n",
+            gradle_version_code=9,
+        )
+        r_prev = {"tag_name": "v1.3.8", "body": "- **Version:** `1.3.8` (`versionCode` `12`)"}
+
+        # First push after setting baseVersionName="1.4.0", baseVersionCode=13 -> exact v1.4.0 / 13
+        res_140 = compute_next_release(
+            target_sha="8" * 40,
+            base_version_code=13,
+            base_version_tuple=(1, 4, 0),
+            existing_tags=[t_prev],
+            existing_releases=[r_prev],
+            ancestor_tags=["v1.3.8"],
+        )
+        self.assertFalse(res_140["already_released"])
+        self.assertEqual(res_140["tag"], "v1.4.0")
+        self.assertEqual(res_140["version_name"], "1.4.0")
+        self.assertEqual(res_140["version_code"], 13)
+        self.assertEqual(res_140["prev_tag"], "v1.3.8")
+
+        # Subsequent push without touching Gradle -> increments automatically to v1.4.1 / 14
+        t_140 = ExistingTag(
+            tag="v1.4.0",
+            commit_sha="8" * 40,
+            annotation="MacroX v1.4.0\n\nMacroX-Version-Code: 13\nMacroX-Version-Name: 1.4.0\n",
+            gradle_version_code=13,
+        )
+        r_140 = {"tag_name": "v1.4.0", "body": "- **Version:** `1.4.0` (`versionCode` `13`)"}
+        res_141 = compute_next_release(
+            target_sha="9" * 40,
+            base_version_code=13,
+            base_version_tuple=(1, 4, 0),
+            existing_tags=[t_prev, t_140],
+            existing_releases=[r_prev, r_140],
+            ancestor_tags=["v1.3.8", "v1.4.0"],
+        )
+        self.assertFalse(res_141["already_released"])
+        self.assertEqual(res_141["tag"], "v1.4.1")
+        self.assertEqual(res_141["version_name"], "1.4.1")
+        self.assertEqual(res_141["version_code"], 14)
+
     def test_deleted_release_or_orphan_tag_never_reuses_version(self) -> None:
         # Tag v1.3.6 exists (even without GitHub release) and Release v1.3.7 exists (even without Git tag)
         t_orphan = ExistingTag(

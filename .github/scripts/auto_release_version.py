@@ -130,7 +130,7 @@ def compute_next_release(
     # Collect all known tags, semantic versions, and highest known versionCode
     all_taken_tags: set[str] = set(tag_by_name.keys()) | published_release_tags
     known_versions: list[tuple[int, int, int]] = []
-    highest_released_code = base_version_code
+    highest_released_code = 0
 
     for t in existing_tags:
         sv = parse_semver(t.tag)

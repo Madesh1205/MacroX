@@ -26,6 +26,9 @@ import com.example.update.UpdateProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
@@ -40,11 +43,25 @@ class AppContainer(context: Context) {
     @Volatile
     var autoFallbackOnDisconnectCached: Boolean = true
 
+    private val _processRecoveryNotice =
+        MutableStateFlow<com.example.repository.ProcessRecoveryNotice?>(null)
+    val processRecoveryNotice: StateFlow<com.example.repository.ProcessRecoveryNotice?> =
+        _processRecoveryNotice.asStateFlow()
+
+    fun publishProcessRecoveryNotice(notice: com.example.repository.ProcessRecoveryNotice?) {
+        _processRecoveryNotice.value = notice
+    }
+
+    fun dismissProcessRecoveryNotice() {
+        _processRecoveryNotice.value = null
+    }
+
     val database: AppDatabase = AppDatabase.getInstance(appContext)
     val macroRepository: MacroRepository = MacroRepository(
         macroDao = database.macroDao(),
         floatingButtonDao = database.floatingButtonDao(),
-        database = database
+        database = database,
+        gameProfileDao = database.gameProfileDao()
     )
     val settingsRepository: SettingsRepository = SettingsRepository(appContext)
     val directCoordinator: DirectEngineCoordinator = DirectEngineCoordinator(
@@ -116,6 +133,18 @@ class GameMacroApplication : Application() {
                 AccessibilityServiceBridge.volumeUpHoldEnabled = cfg.volumeUpHoldToRepeat
                 container.preferDirectModeCached = cfg.preferDirectMode
                 container.autoFallbackOnDisconnectCached = cfg.autoFallbackOnDisconnect
+            }
+        }
+        appScope.launch(Dispatchers.IO) {
+            val recovery = runCatching {
+                container.settingsRepository.consumeInterruptedRuntimeRecovery()
+            }.getOrNull()
+            if (recovery != null) {
+                container.publishProcessRecoveryNotice(recovery)
+                container.playbackEngine.notifyInterrupted(
+                    macroName = recovery.label,
+                    reason = "Previous ${recovery.kind.lowercase()} session '${recovery.label}' was stopped when Android closed the background process. Playback was not resumed automatically."
+                )
             }
         }
     }

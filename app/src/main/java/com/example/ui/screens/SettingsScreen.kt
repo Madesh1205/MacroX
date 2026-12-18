@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,21 +15,27 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,13 +49,15 @@ import com.example.direct.DirectEngineStatus
 import com.example.model.AppSettings
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
+import com.example.overlay.DockAutoHideController
 import com.example.permissions.DeviceCompatibilityReport
 import com.example.permissions.PermissionStatus
+import com.example.playback.GestureScheduler
 import com.example.ui.components.PermissionStatusRow
+import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SettingsAboutUpdatePanel
 import com.example.ui.components.SettingsRow
 import com.example.ui.components.SettingsSection
-import com.example.update.UpdateUiState
 import com.example.ui.theme.BrightPurple
 import com.example.ui.theme.ButtonColorPresets
 import com.example.ui.theme.ElectricPurple
@@ -59,15 +68,14 @@ import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.SurfaceDivider
 import com.example.ui.theme.SurfaceElevated
+import com.example.ui.theme.SurfaceSecondary
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import java.util.Locale
-import kotlin.math.roundToInt
-
-import com.example.overlay.DockAutoHideController
-import com.example.playback.GestureScheduler
+import com.example.update.UpdateUiState
+import com.example.util.MacroFormatters
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -79,6 +87,7 @@ fun SettingsScreen(
     isForegroundServiceActive: Boolean,
     onOpenActivationCenter: () -> Unit = {},
     onOpenHelp: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
     onSetDefaultSpeed: (Float) -> Unit,
     onSetTurboZeroGap: (Boolean) -> Unit,
     onSetDefaultRepeatMode: (RepeatMode) -> Unit,
@@ -151,7 +160,7 @@ fun SettingsScreen(
                     SettingsRow(
                         title = "Default Playback Speed",
                         subtitle = "Applied to newly recorded macros",
-                        valueText = String.format(Locale.US, "%.2fx", settings.defaultPlaybackSpeed),
+                        valueText = MacroFormatters.formatSpeed(settings.defaultPlaybackSpeed),
                         valueColor = BrightPurple
                     )
                     SectionDivider()
@@ -255,12 +264,48 @@ fun SettingsScreen(
                         }
                     )
 
+                    if (settings.liveTouchEchoEnabled && !permissionStatus.isPlaybackReady) {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = SurfaceSecondary,
+                            border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_live_echo_a11y_warning")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Accessibility Service is currently off — Live Touch Echo cannot forward touches until enabled.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StatusWarning,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                TextButton(
+                                    onClick = onOpenAccessibilitySettings,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("settings_live_echo_enable_btn")
+                                ) {
+                                    Text("Enable", color = BrightPurple)
+                                }
+                            }
+                        }
+                    }
+
                     SectionDivider()
 
                     SettingsRow(
                         title = "Recording Compatibility",
                         subtitle = compatibilityReport.recordingCapabilitySummary,
-                        valueText = if (compatibilityReport.supportsAccessibilityMotionCapture) "API 34+" else "Pad Only",
+                        valueText = if (compatibilityReport.supportsAccessibilityMotionCapture) "API 34+" else "Overlay Pad",
                         valueColor = if (compatibilityReport.supportsAccessibilityMotionCapture) StatusSuccess else StatusWarning
                     )
                 }
@@ -275,7 +320,7 @@ fun SettingsScreen(
                     ) {
                         Text("Playback Speed", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                         Text(
-                            text = String.format(Locale.US, "%.2fx", settings.defaultPlaybackSpeed),
+                            text = MacroFormatters.formatSpeed(settings.defaultPlaybackSpeed),
                             style = MaterialTheme.typography.labelMedium,
                             color = BrightPurple
                         )
@@ -343,30 +388,43 @@ fun SettingsScreen(
 
                     Text("Repeat Behaviour", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                     Spacer(Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    val repeatRows = remember { RepeatMode.entries.chunked(2) }
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        RepeatMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.defaultRepeatMode == mode,
-                                onClick = { onSetDefaultRepeatMode(mode) },
-                                label = {
-                                    Text(
-                                        when (mode) {
-                                            RepeatMode.ONCE -> "Once"
-                                            RepeatMode.COUNT -> "Count (${settings.defaultRepeatCount}x)"
-                                            RepeatMode.INFINITE -> "Infinite"
-                                            RepeatMode.HOLD_TO_REPEAT -> "Hold"
-                                        }
+                        repeatRows.forEach { rowModes ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowModes.forEach { mode ->
+                                    FilterChip(
+                                        selected = settings.defaultRepeatMode == mode,
+                                        onClick = { onSetDefaultRepeatMode(mode) },
+                                        label = {
+                                            Text(
+                                                text = when (mode) {
+                                                    RepeatMode.ONCE -> "Once"
+                                                    RepeatMode.COUNT -> "Count (${settings.defaultRepeatCount}x)"
+                                                    RepeatMode.INFINITE -> "Infinite"
+                                                    RepeatMode.HOLD_TO_REPEAT -> "Hold"
+                                                },
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = PurpleSubtle,
+                                            selectedLabelColor = BrightPurple
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_repeat_${mode.name.lowercase()}")
                                     )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = PurpleSubtle,
-                                    selectedLabelColor = BrightPurple
-                                ),
-                                modifier = Modifier.testTag("settings_repeat_${mode.name.lowercase()}")
-                            )
+                                }
+                            }
                         }
                     }
 
@@ -483,23 +541,18 @@ fun SettingsScreen(
                     SectionDivider()
 
                     Text("Default Button Accent", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(6.dp))
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        ButtonColorPresets.forEach { (argb, _) ->
+                        ButtonColorPresets.forEach { (argb, colorName) ->
                             val selected = settings.defaultButtonColorArgb == argb
                             Box(
                                 modifier = Modifier
-                                    .size(if (selected) 30.dp else 24.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
-                                    .background(Color(argb))
-                                    .border(
-                                        width = if (selected) 2.dp else 1.dp,
-                                        color = if (selected) TextPrimary else SurfaceDivider,
-                                        shape = CircleShape
-                                    )
                                     .clickable {
                                         onSetDefaultButtonAppearance(
                                             argb,
@@ -507,7 +560,21 @@ fun SettingsScreen(
                                             settings.defaultButtonAlpha
                                         )
                                     }
-                            )
+                                    .testTag("settings_accent_$colorName"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(if (selected) 28.dp else 22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(argb))
+                                        .border(
+                                            width = if (selected) 2.dp else 1.dp,
+                                            color = if (selected) TextPrimary else SurfaceDivider,
+                                            shape = CircleShape
+                                        )
+                                )
+                            }
                         }
                     }
 
@@ -593,7 +660,7 @@ fun SettingsScreen(
                             "Required to replay macros with dispatchGesture()"
                         },
                         isGranted = permissionStatus.isPlaybackReady,
-                        actionLabel = "Configure",
+                        actionLabel = if (permissionStatus.isPlaybackReady) "Settings" else "Enable",
                         onActionClick = onOpenAccessibilitySettings,
                         testTag = "settings_accessibility_btn"
                     )
@@ -627,7 +694,7 @@ fun SettingsScreen(
                             "Required to draw floating buttons above games"
                         },
                         isGranted = permissionStatus.overlayGranted,
-                        actionLabel = "Configure",
+                        actionLabel = if (permissionStatus.overlayGranted) "Settings" else "Enable",
                         onActionClick = onOpenOverlaySettings,
                         testTag = "settings_overlay_btn"
                     )
@@ -640,7 +707,7 @@ fun SettingsScreen(
                             "Recommended on Android 13+ for quick STOP ALL control"
                         },
                         isGranted = permissionStatus.notificationsGranted,
-                        actionLabel = if (permissionStatus.notificationsGranted) "Settings" else "Allow",
+                        actionLabel = if (permissionStatus.notificationsGranted) "Settings" else "Enable",
                         onActionClick = onRequestNotificationPermission,
                         testTag = "settings_notifications_btn"
                     )
@@ -708,6 +775,16 @@ fun SettingsScreen(
                         text = compatibilityReport.recordingLimitationDetails,
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    SecondaryButton(
+                        text = "Open System & Engine Diagnostics",
+                        accentColor = BrightPurple,
+                        borderColor = ElectricPurple.copy(alpha = 0.55f),
+                        onClick = onOpenDiagnostics,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_open_diagnostics_btn")
                     )
                 }
             }

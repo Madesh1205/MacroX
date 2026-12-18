@@ -86,7 +86,7 @@ object PermissionsManager {
     fun getCompatibilityReport(): DeviceCompatibilityReport {
         val sdk = Build.VERSION.SDK_INT
         val versionLabel = "Android ${Build.VERSION.RELEASE} (API $sdk)"
-        val model = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+        val model = com.example.util.MacroFormatters.formatDeviceModel(Build.MANUFACTURER, Build.MODEL)
         val maxStrokes = runCatching { GestureDescription.getMaxStrokeCount() }.getOrDefault(10)
         val maxDuration = runCatching { GestureDescription.getMaxGestureDuration() }.getOrDefault(60_000L)
         val supportsMotionApi = sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE

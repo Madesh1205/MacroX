@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -10,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -128,6 +131,7 @@ fun HelpScreen(
     onOpenAccessibilitySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit
 ) {
+    BackHandler(onBack = onBack)
     val parsedInitialTopic = remember(initialTopicName) {
         HelpTopic.entries.firstOrNull { it.name.equals(initialTopicName, ignoreCase = true) }
             ?: HelpTopic.ALL
@@ -421,7 +425,7 @@ fun HelpScreen(
                                 tint = TextPrimary
                             )
                         }
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Tutorial & Help",
                                 style = MaterialTheme.typography.titleLarge,
@@ -431,11 +435,13 @@ fun HelpScreen(
                                 text = "Step-by-step guide to recording, playback & Direct Mode",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
+
+                    Spacer(Modifier.width(8.dp))
 
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -530,7 +536,7 @@ fun HelpScreen(
                             },
                             isGranted = directStatus.isActive,
                             statusLabel = if (directStatus.isActive) "Active" else "Optional",
-                            actionLabel = if (directStatus.isActive) "Manage" else "Setup",
+                            actionLabel = if (directStatus.isActive) "Settings" else "Enable",
                             onActionClick = onOpenActivationCenter,
                             testTag = "help_open_direct_button"
                         )
@@ -562,14 +568,16 @@ fun HelpScreen(
                         FilterChip(
                             selected = selected,
                             onClick = { selectedTopic = topic },
-                            label = { Text(topic.label, maxLines = 1) },
+                            label = { Text(topic.label, maxLines = 1, softWrap = false) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PurpleSubtle,
                                 selectedLabelColor = BrightPurple,
                                 containerColor = SurfacePrimary,
                                 labelColor = TextSecondary
                             ),
-                            modifier = Modifier.testTag("help_filter_${topic.name.lowercase()}")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("help_filter_${topic.name.lowercase()}")
                         )
                     }
                 }
@@ -749,26 +757,53 @@ private fun TutorialSectionCard(
 
         if (section.primaryActionLabel != null && onPrimaryAction != null) {
             Spacer(Modifier.height(14.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                PrimaryPurpleButton(
-                    text = section.primaryActionLabel,
-                    onClick = onPrimaryAction,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("help_action_primary_${section.id}")
-                )
-                if (section.secondaryActionLabel != null && onSecondaryAction != null) {
-                    SecondaryButton(
-                        text = section.secondaryActionLabel,
-                        icon = Icons.Default.Settings,
-                        onClick = onSecondaryAction,
-                        modifier = Modifier
-                            .height(50.dp)
-                            .testTag("help_action_secondary_${section.id}")
-                    )
+            val hasSecondary = section.secondaryActionLabel != null && onSecondaryAction != null
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackActions = hasSecondary && maxWidth < 340.dp
+                if (stackActions) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        PrimaryPurpleButton(
+                            text = section.primaryActionLabel,
+                            onClick = onPrimaryAction,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("help_action_primary_${section.id}")
+                        )
+                        SecondaryButton(
+                            text = section.secondaryActionLabel!!,
+                            icon = Icons.Default.Settings,
+                            onClick = onSecondaryAction!!,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("help_action_secondary_${section.id}")
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        PrimaryPurpleButton(
+                            text = section.primaryActionLabel,
+                            onClick = onPrimaryAction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("help_action_primary_${section.id}")
+                        )
+                        if (hasSecondary) {
+                            SecondaryButton(
+                                text = section.secondaryActionLabel!!,
+                                icon = Icons.Default.Settings,
+                                onClick = onSecondaryAction!!,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("help_action_secondary_${section.id}")
+                            )
+                        }
+                    }
                 }
             }
         }

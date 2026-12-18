@@ -4,6 +4,8 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.model.FloatingButtonConfig
+import com.example.model.FloatingButtonTriggerMode
+import com.example.model.GameProfile
 import com.example.model.MacroData
 import com.example.model.MacroJsonSerializer
 import com.example.model.RepeatMode
@@ -72,7 +74,8 @@ data class FloatingButtonEntity(
     val alpha: Float,
     val posX: Int,
     val posY: Int,
-    val isEnabled: Boolean
+    val isEnabled: Boolean,
+    val triggerMode: String = FloatingButtonTriggerMode.FOLLOW_MACRO.name
 ) {
     fun toDomain(): FloatingButtonConfig = FloatingButtonConfig(
         id = id,
@@ -83,7 +86,9 @@ data class FloatingButtonEntity(
         alpha = alpha,
         posX = posX,
         posY = posY,
-        isEnabled = isEnabled
+        isEnabled = isEnabled,
+        triggerMode = runCatching { FloatingButtonTriggerMode.valueOf(triggerMode) }
+            .getOrDefault(FloatingButtonTriggerMode.FOLLOW_MACRO)
     )
 
     companion object {
@@ -96,7 +101,59 @@ data class FloatingButtonEntity(
             alpha = config.alpha,
             posX = config.posX,
             posY = config.posY,
-            isEnabled = config.isEnabled
+            isEnabled = config.isEnabled,
+            triggerMode = config.triggerMode.name
+        )
+    }
+}
+
+@Entity(
+    tableName = "game_profiles",
+    indices = [Index(value = ["isActive"])]
+)
+data class GameProfileEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val assignedMacroIdsJson: String,
+    val buttonSnapshotsJson: String,
+    val defaultSpeed: Float,
+    val repeatMode: String,
+    val repeatCount: Int,
+    val turboZeroGapEnabled: Boolean,
+    val isActive: Boolean,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val lastActivatedAt: Long?
+) {
+    fun toDomain(): GameProfile = GameProfile(
+        id = id,
+        name = name,
+        assignedMacroIds = MacroJsonSerializer.macroIdsFromJson(assignedMacroIdsJson),
+        buttonSnapshots = MacroJsonSerializer.profileButtonsFromJson(buttonSnapshotsJson),
+        defaultSpeed = defaultSpeed,
+        repeatMode = runCatching { RepeatMode.valueOf(repeatMode) }.getOrDefault(RepeatMode.ONCE),
+        repeatCount = repeatCount,
+        turboZeroGapEnabled = turboZeroGapEnabled,
+        isActive = isActive,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        lastActivatedAt = lastActivatedAt
+    )
+
+    companion object {
+        fun fromDomain(profile: GameProfile): GameProfileEntity = GameProfileEntity(
+            id = profile.id,
+            name = profile.name,
+            assignedMacroIdsJson = MacroJsonSerializer.macroIdsToJson(profile.assignedMacroIds),
+            buttonSnapshotsJson = MacroJsonSerializer.profileButtonsToJson(profile.buttonSnapshots),
+            defaultSpeed = profile.defaultSpeed,
+            repeatMode = profile.repeatMode.name,
+            repeatCount = profile.repeatCount,
+            turboZeroGapEnabled = profile.turboZeroGapEnabled,
+            isActive = profile.isActive,
+            createdAt = profile.createdAt,
+            updatedAt = profile.updatedAt,
+            lastActivatedAt = profile.lastActivatedAt
         )
     }
 }

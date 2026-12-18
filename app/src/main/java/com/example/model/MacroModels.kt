@@ -43,7 +43,9 @@ enum class RecordingMode {
 }
 
 enum class MacroSortOption(val label: String) {
-    RECENT("Recent"),
+    RECENT("Modified"),
+    RECENTLY_USED("Recently Used"),
+    CREATED("Created"),
     NAME("Name"),
     DURATION("Duration"),
     GESTURE_COUNT("Actions")
@@ -72,6 +74,12 @@ data class MacroData(
         get() = strokes.map { it.fingerId }.distinct().size
 }
 
+enum class FloatingButtonTriggerMode(val label: String, val badge: String) {
+    FOLLOW_MACRO("Macro Default", "M"),
+    TOGGLE("Tap Toggle", "T"),
+    HOLD_TO_REPEAT("Hold-to-Repeat", "H")
+}
+
 data class FloatingButtonConfig(
     val id: Long = 0L,
     val macroId: Long?,
@@ -79,9 +87,66 @@ data class FloatingButtonConfig(
     val colorArgb: Long = 0xFF9B5CFFL,
     val sizeDp: Int = 60,
     val alpha: Float = 0.90f,
-    val posX: Int = 60,
-    val posY: Int = 360,
-    val isEnabled: Boolean = true
+    val posX: Int = 780,
+    val posY: Int = 420,
+    val isEnabled: Boolean = true,
+    val triggerMode: FloatingButtonTriggerMode = FloatingButtonTriggerMode.FOLLOW_MACRO
+)
+
+@JsonClass(generateAdapter = true)
+data class GameProfileButtonSnapshot(
+    val macroId: Long? = null,
+    val label: String,
+    val colorArgb: Long = 0xFF9B5CFFL,
+    val sizeDp: Int = 60,
+    val alpha: Float = 0.90f,
+    val posX: Int = 780,
+    val posY: Int = 420,
+    val isEnabled: Boolean = true,
+    val triggerMode: String = FloatingButtonTriggerMode.FOLLOW_MACRO.name
+) {
+    fun toConfig(): FloatingButtonConfig = FloatingButtonConfig(
+        id = 0L,
+        macroId = macroId,
+        label = label,
+        colorArgb = colorArgb,
+        sizeDp = sizeDp.coerceIn(48, 88),
+        alpha = alpha.coerceIn(0.30f, 1.0f),
+        posX = posX.coerceAtLeast(0),
+        posY = posY.coerceAtLeast(0),
+        isEnabled = isEnabled,
+        triggerMode = runCatching { FloatingButtonTriggerMode.valueOf(triggerMode) }
+            .getOrDefault(FloatingButtonTriggerMode.FOLLOW_MACRO)
+    )
+
+    companion object {
+        fun fromConfig(config: FloatingButtonConfig): GameProfileButtonSnapshot = GameProfileButtonSnapshot(
+            macroId = config.macroId,
+            label = config.label,
+            colorArgb = config.colorArgb,
+            sizeDp = config.sizeDp.coerceIn(48, 88),
+            alpha = config.alpha.coerceIn(0.30f, 1.0f),
+            posX = config.posX.coerceAtLeast(0),
+            posY = config.posY.coerceAtLeast(0),
+            isEnabled = config.isEnabled,
+            triggerMode = config.triggerMode.name
+        )
+    }
+}
+
+data class GameProfile(
+    val id: Long = 0L,
+    val name: String,
+    val assignedMacroIds: List<Long> = emptyList(),
+    val buttonSnapshots: List<GameProfileButtonSnapshot> = emptyList(),
+    val defaultSpeed: Float = 1.0f,
+    val repeatMode: RepeatMode = RepeatMode.ONCE,
+    val repeatCount: Int = 1,
+    val turboZeroGapEnabled: Boolean = false,
+    val isActive: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val lastActivatedAt: Long? = null
 )
 
 enum class DockEdge {
@@ -109,7 +174,7 @@ data class AppSettings(
     val activeDockMacroId: Long? = null,
     val dockEdge: DockEdge = DockEdge.LEFT,
     val dockPosX: Int = 16,
-    val dockPosY: Int = 220,
+    val dockPosY: Int = -1,
     val preferDirectMode: Boolean = true,
     val autoFallbackOnDisconnect: Boolean = true,
     val lastDirectActivationChannel: com.example.direct.DirectActivationChannel =

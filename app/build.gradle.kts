@@ -17,8 +17,8 @@ android {
     minSdk = 29
     targetSdk = 36
 
-    val baseVersionCode = 9
-    val baseVersionName = "1.3.5"
+    val baseVersionCode = 13
+    val baseVersionName = "1.4.0"
     val overrideVersionCode = providers.gradleProperty("macroxVersionCode").orNull
       ?: providers.environmentVariable("MACROX_VERSION_CODE").orNull
     val overrideVersionName = providers.gradleProperty("macroxVersionName").orNull

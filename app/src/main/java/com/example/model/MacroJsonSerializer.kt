@@ -29,6 +29,11 @@ object MacroJsonSerializer {
 
     private val strokeListType = Types.newParameterizedType(List::class.java, GestureStroke::class.java)
     private val strokeListAdapter = moshi.adapter<List<GestureStroke>>(strokeListType)
+    private val profileButtonsType =
+        Types.newParameterizedType(List::class.java, GameProfileButtonSnapshot::class.java)
+    private val profileButtonsAdapter = moshi.adapter<List<GameProfileButtonSnapshot>>(profileButtonsType)
+    private val longListType = Types.newParameterizedType(List::class.java, Long::class.javaObjectType)
+    private val longListAdapter = moshi.adapter<List<Long>>(longListType)
     private val envelopeAdapter = moshi.adapter(MacroExportEnvelope::class.java).indent("  ")
     private val singleMacroAdapter = moshi.adapter(MacroData::class.java).indent("  ")
 
@@ -40,6 +45,28 @@ object MacroJsonSerializer {
         if (json.isBlank()) return emptyList()
         return runCatching {
             strokeListAdapter.fromJson(json).orEmpty()
+        }.getOrElse { emptyList() }
+    }
+
+    fun profileButtonsToJson(buttons: List<GameProfileButtonSnapshot>): String {
+        return profileButtonsAdapter.toJson(buttons)
+    }
+
+    fun profileButtonsFromJson(json: String): List<GameProfileButtonSnapshot> {
+        if (json.isBlank()) return emptyList()
+        return runCatching {
+            profileButtonsAdapter.fromJson(json).orEmpty()
+        }.getOrElse { emptyList() }
+    }
+
+    fun macroIdsToJson(ids: List<Long>): String {
+        return longListAdapter.toJson(ids.distinct())
+    }
+
+    fun macroIdsFromJson(json: String): List<Long> {
+        if (json.isBlank()) return emptyList()
+        return runCatching {
+            longListAdapter.fromJson(json).orEmpty().filter { it > 0L }.distinct()
         }.getOrElse { emptyList() }
     }
 

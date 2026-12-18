@@ -17,12 +17,19 @@ import com.example.model.AppSettings
 import com.example.model.DockEdge
 import com.example.model.RecordingMode
 import com.example.model.RepeatMode
+import com.example.overlay.OverlayLayoutSafety
 import com.example.playback.GestureScheduler
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "game_macro_settings"
+)
+
+data class ProcessRecoveryNotice(
+    val kind: String,
+    val label: String,
+    val startedAtMs: Long
 )
 
 class SettingsRepository(private val context: Context) {
@@ -53,6 +60,9 @@ class SettingsRepository(private val context: Context) {
         val LAST_DIRECT_CHANNEL = stringPreferencesKey("last_direct_activation_channel")
         val A11Y_DISCLOSURE_VERSION = intPreferencesKey("accessibility_disclosure_version")
         val A11Y_DISCLOSURE_ACCEPTED_AT = longPreferencesKey("accessibility_disclosure_accepted_at_ms")
+        val RUNTIME_ACTIVE_KIND = stringPreferencesKey("runtime_active_kind")
+        val RUNTIME_ACTIVE_LABEL = stringPreferencesKey("runtime_active_label")
+        val RUNTIME_ACTIVE_STARTED_AT = longPreferencesKey("runtime_active_started_at_ms")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -102,7 +112,8 @@ class SettingsRepository(private val context: Context) {
             activeDockMacroId = savedDockMacroId,
             dockEdge = savedDockEdge,
             dockPosX = (prefs[Keys.DOCK_POS_X] ?: 16).coerceAtLeast(0),
-            dockPosY = (prefs[Keys.DOCK_POS_Y] ?: 220).coerceAtLeast(0),
+            dockPosY = prefs[Keys.DOCK_POS_Y]?.coerceAtLeast(0)
+                ?: OverlayLayoutSafety.UNINITIALIZED_DOCK_POS_Y,
             preferDirectMode = prefs[Keys.PREFER_DIRECT_MODE] ?: true,
             autoFallbackOnDisconnect = prefs[Keys.AUTO_FALLBACK_ON_DISCONNECT] ?: true,
             lastDirectActivationChannel = prefs[Keys.LAST_DIRECT_CHANNEL]?.let {
@@ -226,6 +237,63 @@ class SettingsRepository(private val context: Context) {
             it[Keys.A11Y_DISCLOSURE_VERSION] = version.coerceAtLeast(0)
             it[Keys.A11Y_DISCLOSURE_ACCEPTED_AT] = acceptedAtMs.coerceAtLeast(0L)
         }
+    }
+
+    suspend fun resetDockPosition() {
+        context.settingsDataStore.edit {
+            it.remove(Keys.DOCK_POS_X)
+            it.remove(Keys.DOCK_POS_Y)
+        }
+    }
+
+    suspend fun applyProfileRuntimeSettings(
+        speed: Float,
+        repeatMode: RepeatMode,
+        repeatCount: Int,
+        turboZeroGap: Boolean
+    ) {
+        context.settingsDataStore.edit {
+            it[Keys.DEFAULT_SPEED] = speed.coerceIn(GestureScheduler.MIN_SPEED, GestureScheduler.MAX_SPEED)
+            it[Keys.DEFAULT_REPEAT_MODE] = repeatMode.name
+            it[Keys.DEFAULT_REPEAT_COUNT] = repeatCount.coerceIn(1, 999)
+            it[Keys.TURBO_ZERO_GAP] = turboZeroGap
+        }
+    }
+
+    suspend fun markRuntimeSessionActive(kind: String, label: String) {
+        context.settingsDataStore.edit {
+            it[Keys.RUNTIME_ACTIVE_KIND] = kind.take(32)
+            it[Keys.RUNTIME_ACTIVE_LABEL] = label.take(64)
+            it[Keys.RUNTIME_ACTIVE_STARTED_AT] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun clearRuntimeSessionActive() {
+        context.settingsDataStore.edit {
+            it.remove(Keys.RUNTIME_ACTIVE_KIND)
+            it.remove(Keys.RUNTIME_ACTIVE_LABEL)
+            it.remove(Keys.RUNTIME_ACTIVE_STARTED_AT)
+        }
+    }
+
+    suspend fun consumeInterruptedRuntimeRecovery(): ProcessRecoveryNotice? {
+        var found: ProcessRecoveryNotice? = null
+        context.settingsDataStore.edit { prefs ->
+            val kind = prefs[Keys.RUNTIME_ACTIVE_KIND]
+            val label = prefs[Keys.RUNTIME_ACTIVE_LABEL]
+            val started = prefs[Keys.RUNTIME_ACTIVE_STARTED_AT] ?: 0L
+            if (!kind.isNullOrBlank()) {
+                found = ProcessRecoveryNotice(
+                    kind = kind,
+                    label = label.orEmpty().ifBlank { "Macro session" },
+                    startedAtMs = started
+                )
+            }
+            prefs.remove(Keys.RUNTIME_ACTIVE_KIND)
+            prefs.remove(Keys.RUNTIME_ACTIVE_LABEL)
+            prefs.remove(Keys.RUNTIME_ACTIVE_STARTED_AT)
+        }
+        return found
     }
 
     suspend fun resetAccessibilityDisclosureConsent() {

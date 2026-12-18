@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -76,7 +78,7 @@ import com.example.ui.components.MacroStatusCard
 import com.example.ui.components.MacroXIcons
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.TimelineTrack
-import com.example.ui.components.formatDuration
+import com.example.util.MacroFormatters
 import com.example.ui.theme.BrightPurple
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.FingerTrackColors
@@ -109,6 +111,8 @@ fun EditorScreen(
     onSaveMacro: (MacroData) -> Unit,
     onPlayLiveMacro: (MacroData) -> Unit
 ) {
+    BackHandler(onBack = onBack)
+
     if (macro == null) {
         Box(
             modifier = Modifier
@@ -237,7 +241,7 @@ fun EditorScreen(
                         )
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = "${draft.strokes.size} gestures  ·  ${formatDuration(draft.totalDurationMs)}  ·  ${draft.distinctFingerCount.coerceAtLeast(1)} finger(s)  ·  ${draft.recordedWidth}×${draft.recordedHeight}",
+                            text = "${MacroFormatters.formatActionCount(draft.strokes.size)}  ·  ${MacroFormatters.formatDuration(draft.totalDurationMs)}  ·  ${draft.distinctFingerCount.coerceAtLeast(1)} finger(s)  ·  ${draft.recordedWidth}×${draft.recordedHeight}",
                             style = MaterialTheme.typography.labelMedium,
                             color = TextSecondary
                         )
@@ -255,7 +259,7 @@ fun EditorScreen(
                             Column {
                                 Text("Playback Preview", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                                 Text(
-                                    text = "${formatDuration(previewTimeMs)} / ${formatDuration(draft.totalDurationMs)}",
+                                    text = "${MacroFormatters.formatDuration(previewTimeMs)} / ${MacroFormatters.formatDuration(draft.totalDurationMs)}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = TextSecondary
                                 )
@@ -391,7 +395,7 @@ fun EditorScreen(
                         ) {
                             Text("Playback Speed", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
                             Text(
-                                text = "${String.format(Locale.US, "%.2fx", draft.defaultSpeed)} · ${formatDuration((draft.totalDurationMs / draft.defaultSpeed).toLong())}",
+                                text = "${MacroFormatters.formatSpeed(draft.defaultSpeed)} · ${MacroFormatters.formatDuration((draft.totalDurationMs / draft.defaultSpeed).toLong())}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = BrightPurple
                             )
@@ -406,12 +410,14 @@ fun EditorScreen(
                                 FilterChip(
                                     selected = selected,
                                     onClick = { draft = draft.copy(defaultSpeed = preset) },
-                                    label = { Text("${preset.roundToInt()}x", maxLines = 1) },
+                                    label = { Text("${preset.roundToInt()}x", maxLines = 1, softWrap = false) },
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = PurpleSubtle,
                                         selectedLabelColor = BrightPurple
                                     ),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
                                 )
                             }
                         }
@@ -460,30 +466,43 @@ fun EditorScreen(
                             )
                         }
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = SurfaceDivider)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            RepeatMode.entries.forEach { mode ->
-                                FilterChip(
-                                    selected = draft.repeatMode == mode,
-                                    onClick = { draft = draft.copy(repeatMode = mode) },
-                                    label = {
-                                        Text(
-                                            when (mode) {
-                                                RepeatMode.ONCE -> "Once"
-                                                RepeatMode.COUNT -> "Repeat (${draft.repeatCount}x)"
-                                                RepeatMode.INFINITE -> "Infinite"
-                                                RepeatMode.HOLD_TO_REPEAT -> "Hold"
-                                            }
+                            RepeatMode.entries.chunked(2).forEach { rowModes ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    rowModes.forEach { mode ->
+                                        FilterChip(
+                                            selected = draft.repeatMode == mode,
+                                            onClick = { draft = draft.copy(repeatMode = mode) },
+                                            label = {
+                                                Text(
+                                                    text = when (mode) {
+                                                        RepeatMode.ONCE -> "Once"
+                                                        RepeatMode.COUNT -> "Repeat (${draft.repeatCount}x)"
+                                                        RepeatMode.INFINITE -> "Infinite"
+                                                        RepeatMode.HOLD_TO_REPEAT -> "Hold"
+                                                    },
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = PurpleSubtle,
+                                                selectedLabelColor = BrightPurple
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("editor_repeat_${mode.name.lowercase()}")
                                         )
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = PurpleSubtle,
-                                        selectedLabelColor = BrightPurple
-                                    ),
-                                    modifier = Modifier.testTag("editor_repeat_${mode.name.lowercase()}")
-                                )
+                                    }
+                                }
                             }
                         }
                         if (draft.repeatMode == RepeatMode.COUNT) {
@@ -765,12 +784,14 @@ private fun SelectedGestureInspector(
                 onClick = { onDeleteStroke(stroke.id) },
                 border = BorderStroke(1.dp, StatusError.copy(alpha = 0.65f)),
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.testTag("editor_delete_stroke_button")
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("editor_delete_stroke_button")
             ) {
                 Icon(Icons.Default.Delete, contentDescription = null, tint = StatusError, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Delete", color = StatusError)
+                Text("Delete", color = StatusError, maxLines = 1, softWrap = false)
             }
         }
 
@@ -829,11 +850,12 @@ private fun SelectedGestureInspector(
                 FilterChip(
                     selected = stroke.fingerId == f,
                     onClick = { onUpdateStroke(stroke.copy(fingerId = f)) },
-                    label = { Text("F${f + 1}") },
+                    label = { Text("F${f + 1}", maxLines = 1, softWrap = false) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = chipColor.copy(alpha = 0.22f),
                         selectedLabelColor = chipColor
-                    )
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp)
                 )
             }
         }
@@ -866,30 +888,38 @@ private fun NudgeRow(
                 onClick = onDecreaseLarge,
                 border = BorderStroke(1.dp, SurfaceDivider),
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                modifier = Modifier.weight(1f)
-            ) { Text("-50ms", color = TextPrimary, style = MaterialTheme.typography.labelMedium) }
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+            ) { Text("-50ms", color = TextPrimary, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false) }
             OutlinedButton(
                 onClick = onDecreaseFine,
                 border = BorderStroke(1.dp, SurfaceDivider),
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                modifier = Modifier.weight(1f)
-            ) { Text("-10ms", color = BrightPurple, style = MaterialTheme.typography.labelMedium) }
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+            ) { Text("-10ms", color = BrightPurple, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false) }
             OutlinedButton(
                 onClick = onIncreaseFine,
                 border = BorderStroke(1.dp, SurfaceDivider),
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                modifier = Modifier.weight(1f)
-            ) { Text("+10ms", color = BrightPurple, style = MaterialTheme.typography.labelMedium) }
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+            ) { Text("+10ms", color = BrightPurple, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false) }
             OutlinedButton(
                 onClick = onIncreaseLarge,
                 border = BorderStroke(1.dp, SurfaceDivider),
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                modifier = Modifier.weight(1f)
-            ) { Text("+50ms", color = TextPrimary, style = MaterialTheme.typography.labelMedium) }
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+            ) { Text("+50ms", color = TextPrimary, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false) }
         }
     }
 }

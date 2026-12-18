@@ -65,6 +65,7 @@ import com.example.ui.components.MacroXIcons
 import com.example.ui.components.NavDestinationItem
 import com.example.ui.components.SaveRecordedMacroDialog
 import com.example.ui.screens.ActivationCenterScreen
+import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.EditorScreen
 import com.example.ui.screens.FloatingControlsScreen
 import com.example.ui.screens.HelpScreen
@@ -83,6 +84,7 @@ private const val ROUTE_RECORD = "record"
 private const val ROUTE_FLOATING = "floating"
 private const val ROUTE_SETTINGS = "settings"
 private const val ROUTE_ACTIVATE = "activate"
+private const val ROUTE_DIAGNOSTICS = "diagnostics"
 private const val ROUTE_HELP_PATTERN = "help?topic={topic}"
 private fun helpRoute(topic: HelpTopic = HelpTopic.ALL) = "help?topic=${topic.name}"
 private const val ROUTE_EDITOR_PATTERN = "editor/{macroId}"
@@ -144,9 +146,14 @@ fun GameMacroApp(
     val recentMacros by viewModel.recentMacros.collectAsStateWithLifecycle()
     val filteredMacros by viewModel.filteredMacros.collectAsStateWithLifecycle()
     val floatingButtons by viewModel.floatingButtons.collectAsStateWithLifecycle()
+    val gameProfiles by viewModel.gameProfiles.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val permissionStatus by viewModel.permissionStatus.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val activePlaybacks by viewModel.activePlaybacks.collectAsStateWithLifecycle()
+    val processRecoveryNotice by viewModel.processRecoveryNotice.collectAsStateWithLifecycle()
+    val overlapReport by viewModel.overlapReport.collectAsStateWithLifecycle()
+    val diagnosticsSnapshot by viewModel.diagnosticsSnapshot.collectAsStateWithLifecycle()
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
     val isMacroOverlayActive by viewModel.isMacroOverlayActive.collectAsStateWithLifecycle()
     val isRecordingOverlayActive by viewModel.isRecordingOverlayActive.collectAsStateWithLifecycle()
@@ -157,7 +164,9 @@ fun GameMacroApp(
     val sortOption by viewModel.sortOption.collectAsStateWithLifecycle()
     val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
 
+    val (previewScreenWidthPx, previewScreenHeightPx) = remember { viewModel.currentPreviewScreenSize() }
     var pendingExportMacroId by remember { mutableStateOf<Long?>(null) }
+    var pendingExportSelectedIds by remember { mutableStateOf<Set<Long>?>(null) }
 
     // Refresh permissions every time user returns from Android Settings
     DisposableEffect(lifecycleOwner) {
@@ -223,9 +232,10 @@ fun GameMacroApp(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            viewModel.exportMacrosToUri(uri, pendingExportMacroId)
+            viewModel.exportMacrosToUri(uri, pendingExportMacroId, pendingExportSelectedIds)
         }
         pendingExportMacroId = null
+        pendingExportSelectedIds = null
     }
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -293,6 +303,9 @@ fun GameMacroApp(
                                 permissionStatus = permissionStatus,
                                 compatibilityReport = viewModel.compatibilityReport,
                                 playbackState = playbackState,
+                                activePlaybacks = activePlaybacks,
+                                gameProfiles = gameProfiles,
+                                processRecoveryNotice = processRecoveryNotice,
                                 recordingState = recordingState,
                                 directStatus = directStatus,
                                 isMacroOverlayActive = isMacroOverlayActive,
@@ -302,26 +315,30 @@ fun GameMacroApp(
                                 onOpenActivationCenter = {
                                     navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
                                 },
+                                onActivateProfile = viewModel::activateGameProfile,
                                 onSetDefaultSpeed = viewModel::setDefaultSpeed,
                                 onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
                                 onOpenAccessibilitySettings = requestOpenAccessibilitySettings,
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
                                 onPlayOrStopMacro = { macro ->
-                                    if (playbackState is PlaybackState.Playing &&
-                                        (playbackState as PlaybackState.Playing).macroId == macro.id
-                                    ) {
-                                        viewModel.stopAllPlayback()
+                                    if (activePlaybacks.containsKey(macro.id)) {
+                                        viewModel.stopMacro(macro.id)
                                     } else {
                                         viewModel.playMacro(macro)
                                     }
                                 },
+                                onPauseMacro = viewModel::pauseMacro,
+                                onResumeMacro = viewModel::resumeMacro,
+                                onStopMacro = viewModel::stopMacro,
                                 onStopAllPlayback = viewModel::stopAllPlayback,
                                 onDismissPlaybackError = viewModel::dismissPlaybackError,
+                                onDismissProcessRecoveryNotice = viewModel::dismissProcessRecoveryNotice,
                                 onEditMacro = { id -> navController.navigate(editorRoute(id)) },
                                 onRenameMacro = viewModel::renameMacro,
                                 onDuplicateMacro = viewModel::duplicateMacro,
                                 onExportSingleJson = { macro ->
                                     pendingExportMacroId = macro.id
+                                    pendingExportSelectedIds = null
                                     val safeFile = macro.name.replace(Regex("[^A-Za-z0-9_-]"), "_").lowercase()
                                     exportJsonLauncher.launch("${safeFile.ifBlank { "macro" }}.json")
                                 },
@@ -329,6 +346,9 @@ fun GameMacroApp(
                                 onNavigateToLibrary = { navigateTopLevel(ROUTE_LIBRARY) },
                                 onNavigateToFloating = { navigateTopLevel(ROUTE_FLOATING) },
                                 onNavigateToSettings = { navigateTopLevel(ROUTE_SETTINGS) },
+                                onNavigateToDiagnostics = {
+                                    navController.navigate(ROUTE_DIAGNOSTICS) { launchSingleTop = true }
+                                },
                                 onOpenHelp = {
                                     navController.navigate(helpRoute()) { launchSingleTop = true }
                                 },
@@ -346,32 +366,42 @@ fun GameMacroApp(
                                 searchQuery = searchQuery,
                                 sortOption = sortOption,
                                 playbackState = playbackState,
+                                activePlaybacks = activePlaybacks,
                                 onSearchQueryChange = viewModel::updateSearchQuery,
                                 onSortOptionChange = viewModel::updateSortOption,
                                 onPlayOrStopMacro = { macro ->
-                                    if (playbackState is PlaybackState.Playing &&
-                                        (playbackState as PlaybackState.Playing).macroId == macro.id
-                                    ) {
-                                        viewModel.stopAllPlayback()
+                                    if (activePlaybacks.containsKey(macro.id)) {
+                                        viewModel.stopMacro(macro.id)
                                     } else {
                                         viewModel.playMacro(macro)
                                     }
                                 },
+                                onPauseMacro = viewModel::pauseMacro,
+                                onResumeMacro = viewModel::resumeMacro,
+                                onStopMacro = viewModel::stopMacro,
                                 onStopAllPlayback = viewModel::stopAllPlayback,
                                 onDismissPlaybackError = viewModel::dismissPlaybackError,
                                 onEditMacro = { id -> navController.navigate(editorRoute(id)) },
                                 onRenameMacro = viewModel::renameMacro,
                                 onDuplicateMacro = viewModel::duplicateMacro,
                                 onDeleteMacro = viewModel::deleteMacro,
+                                onDeleteMacros = viewModel::deleteMacros,
                                 onImportJson = {
                                     importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                                 },
                                 onExportAllJson = {
                                     pendingExportMacroId = null
+                                    pendingExportSelectedIds = null
                                     exportJsonLauncher.launch("macrox_macros_backup.json")
+                                },
+                                onExportSelectedJson = { ids ->
+                                    pendingExportMacroId = null
+                                    pendingExportSelectedIds = ids
+                                    exportJsonLauncher.launch("macrox_selected_${ids.size}_macros.json")
                                 },
                                 onExportSingleJson = { macro ->
                                     pendingExportMacroId = macro.id
+                                    pendingExportSelectedIds = null
                                     val safeFile = macro.name.replace(Regex("[^A-Za-z0-9_-]"), "_").lowercase()
                                     exportJsonLauncher.launch("${safeFile.ifBlank { "macro" }}.json")
                                 },
@@ -389,6 +419,7 @@ fun GameMacroApp(
                                 recordingState = recordingState,
                                 directStatus = directStatus,
                                 preferDirectMode = settings.preferDirectMode,
+                                liveTouchEchoEnabled = settings.liveTouchEchoEnabled,
                                 isRecordingOverlayActive = isRecordingOverlayActive,
                                 permissionStatus = permissionStatus,
                                 compatibilityReport = viewModel.compatibilityReport,
@@ -413,6 +444,11 @@ fun GameMacroApp(
                                 settings = settings,
                                 permissionStatus = permissionStatus,
                                 isMacroOverlayActive = isMacroOverlayActive,
+                                gameProfiles = gameProfiles,
+                                overlapReport = overlapReport,
+                                previewScreenWidthPx = previewScreenWidthPx,
+                                previewScreenHeightPx = previewScreenHeightPx,
+                                displayDensity = viewModel.displayDensity,
                                 onToggleMacroOverlay = viewModel::toggleMacroOverlay,
                                 onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
                                 onStopAllPlayback = viewModel::stopAllPlayback,
@@ -420,9 +456,16 @@ fun GameMacroApp(
                                 onUpdateButton = viewModel::updateFloatingButton,
                                 onDeleteButton = viewModel::deleteFloatingButton,
                                 onResetPositions = viewModel::resetFloatingButtonPositions,
+                                onResetDockPosition = viewModel::resetDockPosition,
                                 onUpdateCollapsedByDefault = viewModel::setPanelCollapsedByDefault,
                                 onUpdateDockAutoHideDelaySec = viewModel::setDockAutoHideDelaySec,
-                                onUpdateAutoCreateButtonOnQuickSave = viewModel::setAutoCreateButtonOnQuickSave
+                                onUpdateAutoCreateButtonOnQuickSave = viewModel::setAutoCreateButtonOnQuickSave,
+                                onCreateProfile = viewModel::createGameProfileFromCurrent,
+                                onActivateProfile = viewModel::activateGameProfile,
+                                onSyncProfile = viewModel::syncCurrentLayoutToProfile,
+                                onRenameProfile = viewModel::renameGameProfile,
+                                onDuplicateProfile = viewModel::duplicateGameProfile,
+                                onDeleteProfile = viewModel::deleteGameProfile
                             )
                         }
 
@@ -438,6 +481,9 @@ fun GameMacroApp(
                                 },
                                 onOpenHelp = {
                                     navController.navigate(helpRoute()) { launchSingleTop = true }
+                                },
+                                onOpenDiagnostics = {
+                                    navController.navigate(ROUTE_DIAGNOSTICS) { launchSingleTop = true }
                                 },
                                 onSetDefaultSpeed = viewModel::setDefaultSpeed,
                                 onSetTurboZeroGap = viewModel::setTurboZeroGapEnabled,
@@ -466,6 +512,26 @@ fun GameMacroApp(
                                 onCheckForUpdates = viewModel::checkForUpdatesManual,
                                 onOpenUpdateDialog = viewModel::openUpdateDialog,
                                 onInstallReadyUpdate = viewModel::installVerifiedUpdate,
+                            )
+                        }
+
+                        composable(ROUTE_DIAGNOSTICS) {
+                            DiagnosticsScreen(
+                                diagnostics = diagnosticsSnapshot,
+                                settings = settings,
+                                onBack = { navController.popBackStack() },
+                                onOpenOverlaySettings = { PermissionsManager.openOverlaySettings(context) },
+                                onOpenAccessibilitySettings = requestOpenAccessibilitySettings,
+                                onRequestNotificationPermission = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        PermissionsManager.openAppNotificationSettings(context)
+                                    }
+                                },
+                                onOpenActivationCenter = {
+                                    navController.navigate(ROUTE_ACTIVATE) { launchSingleTop = true }
+                                }
                             )
                         }
 

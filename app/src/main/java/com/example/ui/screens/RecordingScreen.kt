@@ -5,7 +5,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,9 +26,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,7 +57,6 @@ import com.example.ui.components.PermissionStatusRow
 import com.example.ui.components.PrimaryPurpleButton
 import com.example.ui.components.RecordingIndicator
 import com.example.ui.components.SecondaryButton
-import com.example.ui.components.formatDuration
 import com.example.ui.theme.BrightPurple
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -67,14 +71,17 @@ import com.example.ui.theme.SurfaceSecondary
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.util.MacroFormatters
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RecordingScreen(
     preferredMode: RecordingMode,
     recordingState: RecordingSessionState,
     directStatus: DirectEngineStatus = DirectEngineStatus(),
     preferDirectMode: Boolean = true,
+    liveTouchEchoEnabled: Boolean = true,
     isRecordingOverlayActive: Boolean,
     permissionStatus: PermissionStatus,
     compatibilityReport: DeviceCompatibilityReport,
@@ -129,42 +136,73 @@ fun RecordingScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Header
+            // Header (responsive on narrow 360dp screens)
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = "Record",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "Capture multi-touch gestures over games.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val isNarrow = maxWidth < 360.dp
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (BuildConfig.DIRECT_MODE_ENABLED) {
-                            Box(
-                                modifier = Modifier
-                                    .clickable(onClick = onOpenActivationCenter)
-                                    .testTag("record_direct_status_badge")
-                            ) {
-                                DirectStatePill(directStatus = directStatus)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Record",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "Capture multi-touch gestures over games.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            if (!isNarrow) {
+                                Spacer(Modifier.width(8.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (BuildConfig.DIRECT_MODE_ENABLED) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clickable(onClick = onOpenActivationCenter)
+                                                .testTag("record_direct_status_badge")
+                                        ) {
+                                            DirectStatePill(directStatus = directStatus)
+                                        }
+                                    }
+                                    RecordingIndicator(
+                                        status = recordingState.status,
+                                        isOverlayRunning = isRecordingOverlayActive
+                                    )
+                                }
                             }
                         }
-                        RecordingIndicator(
-                            status = recordingState.status,
-                            isOverlayRunning = isRecordingOverlayActive
-                        )
+                        if (isNarrow) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (BuildConfig.DIRECT_MODE_ENABLED) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clickable(onClick = onOpenActivationCenter)
+                                            .testTag("record_direct_status_badge")
+                                    ) {
+                                        DirectStatePill(directStatus = directStatus)
+                                    }
+                                }
+                                RecordingIndicator(
+                                    status = recordingState.status,
+                                    isOverlayRunning = isRecordingOverlayActive
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -319,7 +357,7 @@ fun RecordingScreen(
                                         color = TextPrimary
                                     )
                                     Text(
-                                        text = "@${formatDuration(stroke.startTimeMs)} · ${stroke.durationMs}ms",
+                                        text = "@${MacroFormatters.formatDuration(stroke.startTimeMs)} · ${stroke.durationMs}ms",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = TextSecondary
                                     )
@@ -371,6 +409,7 @@ fun RecordingScreen(
                                 },
                                 selected = selectedMode == RecordingMode.DIRECT_CAPTURE,
                                 enabled = true,
+                                warningWhenSelected = !isDirectCaptureReady,
                                 testTag = "capture_mode_direct",
                                 onClick = {
                                     selectedMode = RecordingMode.DIRECT_CAPTURE
@@ -407,6 +446,45 @@ fun RecordingScreen(
                                 onSelectPreferredMode(RecordingMode.OVERLAY_CAPTURE)
                             }
                         )
+
+                        if (selectedMode == RecordingMode.OVERLAY_CAPTURE &&
+                            liveTouchEchoEnabled &&
+                            !permissionStatus.isPlaybackReady
+                        ) {
+                            Spacer(Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SurfaceSecondary,
+                                border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.65f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("record_live_echo_a11y_warning")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Live Touch Echo needs Accessibility Service enabled to pass taps into games while recording.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StatusWarning,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    TextButton(
+                                        onClick = onOpenAccessibilitySettings,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("record_live_echo_enable_btn")
+                                    ) {
+                                        Text("Enable", color = BrightPurple)
+                                    }
+                                }
+                            }
+                        }
 
                         Spacer(Modifier.height(10.dp))
 
@@ -448,7 +526,7 @@ fun RecordingScreen(
                                 "Required to launch recording controls over games"
                             },
                             isGranted = permissionStatus.overlayGranted,
-                            actionLabel = if (permissionStatus.overlayGranted) null else "Grant",
+                            actionLabel = if (permissionStatus.overlayGranted) null else "Enable",
                             onActionClick = onOpenOverlaySettings,
                             testTag = "record_grant_overlay_btn"
                         )
@@ -547,6 +625,7 @@ private fun TelemetryMetricBox(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CaptureModeTile(
     title: String,
@@ -554,20 +633,28 @@ private fun CaptureModeTile(
     description: String,
     selected: Boolean,
     enabled: Boolean,
+    warningWhenSelected: Boolean = false,
     badgeColor: androidx.compose.ui.graphics.Color? = null,
     testTag: String? = null,
     onClick: () -> Unit
 ) {
+    val activeBorder = when {
+        selected && warningWhenSelected -> StatusWarning
+        selected -> ElectricPurple
+        else -> SurfaceDivider
+    }
+    val activeFill = when {
+        selected && warningWhenSelected -> SurfaceSecondary
+        selected -> PurpleSubtle.copy(alpha = 0.65f)
+        !enabled -> SurfaceSecondary.copy(alpha = 0.45f)
+        else -> SurfaceSecondary
+    }
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = when {
-            selected -> PurpleSubtle.copy(alpha = 0.65f)
-            !enabled -> SurfaceSecondary.copy(alpha = 0.45f)
-            else -> SurfaceSecondary
-        },
+        color = activeFill,
         border = BorderStroke(
             width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) ElectricPurple else SurfaceDivider
+            color = activeBorder
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -575,30 +662,38 @@ private fun CaptureModeTile(
             .clickable(enabled = enabled, onClick = onClick)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
-                    color = if (enabled) TextPrimary else TextMuted,
-                    modifier = Modifier.weight(1f)
+                    color = if (enabled) TextPrimary else TextMuted
                 )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = when {
-                        !enabled -> TextMuted
-                        badgeColor != null -> badgeColor
-                        selected -> BrightPurple
-                        else -> TextSecondary
-                    }
-                )
+                val resolvedBadgeColor = when {
+                    !enabled -> TextMuted
+                    badgeColor != null -> badgeColor
+                    selected -> BrightPurple
+                    else -> TextSecondary
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = resolvedBadgeColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, resolvedBadgeColor.copy(alpha = 0.35f))
+                ) {
+                    Text(
+                        text = badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = resolvedBadgeColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
             }
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
                 text = description,
                 style = MaterialTheme.typography.bodySmall,

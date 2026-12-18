@@ -58,6 +58,9 @@ interface FloatingButtonDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertButton(button: FloatingButtonEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertButtons(buttons: List<FloatingButtonEntity>): List<Long>
+
     @Update
     suspend fun updateButton(button: FloatingButtonEntity)
 
@@ -72,4 +75,34 @@ interface FloatingButtonDao {
 
     @Query("DELETE FROM floating_buttons WHERE id = :id")
     suspend fun deleteButtonById(id: Long)
+
+    @Query("DELETE FROM floating_buttons")
+    suspend fun deleteAllButtons()
+}
+
+@Dao
+interface GameProfileDao {
+    @Query("SELECT * FROM game_profiles ORDER BY isActive DESC, updatedAt DESC")
+    fun observeAllProfiles(): Flow<List<GameProfileEntity>>
+
+    @Query("SELECT * FROM game_profiles ORDER BY isActive DESC, updatedAt DESC")
+    suspend fun getAllProfilesOnce(): List<GameProfileEntity>
+
+    @Query("SELECT * FROM game_profiles WHERE id = :id LIMIT 1")
+    suspend fun getProfileById(id: Long): GameProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertProfile(profile: GameProfileEntity): Long
+
+    @Update
+    suspend fun updateProfile(profile: GameProfileEntity)
+
+    @Query("UPDATE game_profiles SET isActive = 0 WHERE isActive = 1")
+    suspend fun clearActiveFlags()
+
+    @Query("UPDATE game_profiles SET isActive = 1, lastActivatedAt = :activatedAt, updatedAt = :activatedAt WHERE id = :id")
+    suspend fun markProfileActive(id: Long, activatedAt: Long)
+
+    @Query("DELETE FROM game_profiles WHERE id = :id")
+    suspend fun deleteProfileById(id: Long)
 }

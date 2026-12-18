@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -10,12 +12,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -46,12 +50,15 @@ import com.example.R
 import com.example.direct.DirectConnectionState
 import com.example.direct.DirectEngineStatus
 import com.example.model.AppSettings
+import com.example.model.GameProfile
 import com.example.model.MacroData
 import com.example.permissions.DeviceCompatibilityReport
 import com.example.permissions.PermissionStatus
+import com.example.playback.ActiveMacroPlayback
 import com.example.playback.GestureScheduler
 import com.example.playback.PlaybackState
 import com.example.recording.RecordingSessionState
+import com.example.repository.ProcessRecoveryNotice
 import com.example.ui.components.ConfirmationDialog
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.GameMacroTopBar
@@ -61,6 +68,7 @@ import com.example.ui.components.MacroXIcons
 import com.example.ui.components.PermissionStatusRow
 import com.example.ui.components.PlaybackControlBar
 import com.example.ui.components.PrimaryPurpleButton
+import com.example.ui.components.ProcessRecoveryBanner
 import com.example.ui.components.RecordingIndicator
 import com.example.ui.components.RenameMacroDialog
 import com.example.ui.components.SecondaryButton
@@ -78,6 +86,7 @@ import com.example.ui.theme.SurfaceSecondary
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.util.MacroFormatters
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -90,6 +99,9 @@ fun HomeScreen(
     permissionStatus: PermissionStatus,
     compatibilityReport: DeviceCompatibilityReport,
     playbackState: PlaybackState,
+    activePlaybacks: Map<Long, ActiveMacroPlayback> = emptyMap(),
+    gameProfiles: List<GameProfile> = emptyList(),
+    processRecoveryNotice: ProcessRecoveryNotice? = null,
     recordingState: RecordingSessionState,
     directStatus: DirectEngineStatus = DirectEngineStatus(),
     isMacroOverlayActive: Boolean,
@@ -97,13 +109,18 @@ fun HomeScreen(
     onLaunchUnifiedDock: () -> Unit,
     onStartRecordingClick: () -> Unit,
     onOpenActivationCenter: () -> Unit = {},
+    onActivateProfile: (Long) -> Unit = {},
     onSetDefaultSpeed: (Float) -> Unit,
     onSetTurboZeroGap: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onPlayOrStopMacro: (MacroData) -> Unit,
+    onPauseMacro: (Long) -> Unit = {},
+    onResumeMacro: (Long) -> Unit = {},
+    onStopMacro: (Long) -> Unit = {},
     onStopAllPlayback: () -> Unit,
     onDismissPlaybackError: () -> Unit,
+    onDismissProcessRecoveryNotice: () -> Unit = {},
     onEditMacro: (Long) -> Unit,
     onRenameMacro: (Long, String) -> Unit,
     onDuplicateMacro: (Long) -> Unit,
@@ -112,6 +129,7 @@ fun HomeScreen(
     onNavigateToLibrary: () -> Unit,
     onNavigateToFloating: () -> Unit,
     onNavigateToSettings: () -> Unit,
+    onNavigateToDiagnostics: () -> Unit = onNavigateToSettings,
     onOpenHelp: () -> Unit = {},
     onCreateBlankMacro: () -> Unit
 ) {
@@ -141,7 +159,7 @@ fun HomeScreen(
                         androidx.compose.material3.IconButton(
                             onClick = onOpenHelp,
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(48.dp)
                                 .testTag("topbar_help_button")
                         ) {
                             Icon(
@@ -155,10 +173,23 @@ fun HomeScreen(
                 )
             }
 
-            // 2. Active Playback / Error Control Bar
+            // 2. Process-Death Recovery Notice & Active Playback Control Bar
+            if (processRecoveryNotice != null) {
+                item {
+                    ProcessRecoveryBanner(
+                        notice = processRecoveryNotice,
+                        onDismiss = onDismissProcessRecoveryNotice
+                    )
+                }
+            }
+
             item {
                 PlaybackControlBar(
                     playbackState = playbackState,
+                    activePlaybacks = activePlaybacks,
+                    onPauseMacro = onPauseMacro,
+                    onResumeMacro = onResumeMacro,
+                    onStopMacro = onStopMacro,
                     onStopAll = onStopAllPlayback,
                     onDismissMessage = onDismissPlaybackError
                 )
@@ -174,8 +205,9 @@ fun HomeScreen(
                         containerColor = if (directStatus.isActive) PurpleSubtle.copy(alpha = 0.38f) else SurfacePrimary,
                         borderColor = when {
                             directStatus.isActive -> StatusSuccess.copy(alpha = 0.65f)
-                            directStatus.state == DirectConnectionState.FALLBACK_DISCONNECTED -> StatusWarning.copy(alpha = 0.6f)
-                            else -> ElectricPurple.copy(alpha = 0.45f)
+                            directStatus.state == DirectConnectionState.FALLBACK_DISCONNECTED ||
+                                directStatus.state == DirectConnectionState.DEGRADED -> StatusWarning.copy(alpha = 0.65f)
+                            else -> SurfaceDivider
                         },
                         onClick = onOpenActivationCenter
                     ) {
@@ -214,7 +246,7 @@ fun HomeScreen(
                                 borderColor = if (directStatus.isActive) StatusSuccess.copy(alpha = 0.55f) else ElectricPurple.copy(alpha = 0.6f),
                                 onClick = onOpenActivationCenter,
                                 modifier = Modifier
-                                    .height(44.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("home_direct_activate_button")
                             )
                         }
@@ -255,30 +287,60 @@ fun HomeScreen(
 
                     Spacer(Modifier.height(14.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        PrimaryPurpleButton(
-                            text = if (isMacroOverlayActive) "Close Floating Dock" else "Launch Floating Dock",
-                            icon = if (isMacroOverlayActive) MacroXIcons.Stop else MacroXIcons.LayersFilled,
-                            containerColor = if (isMacroOverlayActive) StatusError else ElectricPurple,
-                            onClick = onLaunchUnifiedDock,
-                            modifier = Modifier
-                                .weight(1.45f)
-                                .testTag("launch_unified_dock_button")
-                        )
-                        SecondaryButton(
-                            text = "Record",
-                            icon = MacroXIcons.FiberManualRecordFilled,
-                            accentColor = BrightPurple,
-                            borderColor = ElectricPurple.copy(alpha = 0.55f),
-                            onClick = onStartRecordingClick,
-                            modifier = Modifier
-                                .weight(0.85f)
-                                .height(52.dp)
-                                .testTag("record_new_macro_button")
-                        )
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        if (maxWidth < 360.dp) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                PrimaryPurpleButton(
+                                    text = if (isMacroOverlayActive) "Close Floating Dock" else "Launch Floating Dock",
+                                    icon = if (isMacroOverlayActive) MacroXIcons.Stop else MacroXIcons.LayersFilled,
+                                    containerColor = if (isMacroOverlayActive) StatusError else ElectricPurple,
+                                    onClick = onLaunchUnifiedDock,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("launch_unified_dock_button")
+                                )
+                                SecondaryButton(
+                                    text = "Record",
+                                    icon = MacroXIcons.FiberManualRecordFilled,
+                                    accentColor = BrightPurple,
+                                    borderColor = ElectricPurple.copy(alpha = 0.55f),
+                                    onClick = onStartRecordingClick,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("record_new_macro_button")
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                PrimaryPurpleButton(
+                                    text = if (isMacroOverlayActive) "Close Floating Dock" else "Launch Floating Dock",
+                                    icon = if (isMacroOverlayActive) MacroXIcons.Stop else MacroXIcons.LayersFilled,
+                                    containerColor = if (isMacroOverlayActive) StatusError else ElectricPurple,
+                                    onClick = onLaunchUnifiedDock,
+                                    modifier = Modifier
+                                        .weight(1.45f)
+                                        .testTag("launch_unified_dock_button")
+                                )
+                                SecondaryButton(
+                                    text = "Record",
+                                    icon = MacroXIcons.FiberManualRecordFilled,
+                                    accentColor = BrightPurple,
+                                    borderColor = ElectricPurple.copy(alpha = 0.55f),
+                                    onClick = onStartRecordingClick,
+                                    modifier = Modifier
+                                        .weight(0.85f)
+                                        .height(50.dp)
+                                        .testTag("record_new_macro_button")
+                                )
+                            }
+                        }
                     }
 
                     HorizontalDivider(
@@ -337,7 +399,7 @@ fun HomeScreen(
                             )
                         }
                         Text(
-                            text = "${settings.defaultPlaybackSpeed.roundToInt().takeIf { abs(settings.defaultPlaybackSpeed - it) < 0.05f } ?: settings.defaultPlaybackSpeed}x",
+                            text = MacroFormatters.formatSpeed(settings.defaultPlaybackSpeed),
                             style = MaterialTheme.typography.titleMedium,
                             color = BrightPurple
                         )
@@ -408,6 +470,63 @@ fun HomeScreen(
                 }
             }
 
+            // 4b. Game Profile Fast Switcher (shown when profiles exist)
+            if (gameProfiles.isNotEmpty()) {
+                item {
+                    MacroStatusCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_game_profiles_card")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Game Profiles",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            TextButton(
+                                onClick = onNavigateToFloating,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("home_manage_profiles_btn")
+                            ) {
+                                Text("Manage", color = BrightPurple)
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            gameProfiles.forEach { profile ->
+                                FilterChip(
+                                    selected = profile.isActive,
+                                    onClick = { onActivateProfile(profile.id) },
+                                    label = {
+                                        Text(
+                                            text = profile.name,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = PurpleSubtle,
+                                        selectedLabelColor = BrightPurple
+                                    ),
+                                    modifier = Modifier.testTag("home_profile_chip_${profile.id}")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // 5. Quick Access Row
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -423,7 +542,7 @@ fun HomeScreen(
                         QuickAccessTile(
                             icon = MacroXIcons.FolderOpenFilled,
                             title = "Library",
-                            subtitle = "$totalMacrosCount saved",
+                            subtitle = MacroFormatters.formatMacroCount(totalMacrosCount),
                             onClick = onNavigateToLibrary,
                             modifier = Modifier
                                 .weight(1f)
@@ -443,7 +562,7 @@ fun HomeScreen(
                             icon = MacroXIcons.Memory,
                             title = "Diagnostics",
                             subtitle = "API ${compatibilityReport.apiLevel}",
-                            onClick = onNavigateToSettings,
+                            onClick = onNavigateToDiagnostics,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("home_quick_diagnostics")
@@ -490,10 +609,10 @@ fun HomeScreen(
                                         color = TextPrimary
                                     )
                                     Text(
-                                        text = "How to record, Hold-to-Repeat, Wireless ADB & Shizuku",
+                                        text = "Guides for recording, Hold & Direct Mode",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = TextSecondary,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
@@ -544,11 +663,19 @@ fun HomeScreen(
                 }
             } else {
                 items(recentMacros, key = { it.id }) { macro ->
-                    val isPlaying = playbackState is PlaybackState.Playing && playbackState.macroId == macro.id
+                    val activeSession = activePlaybacks[macro.id]
+                    val isPaused = activeSession?.isPaused == true ||
+                        (playbackState is PlaybackState.Paused && playbackState.macroId == macro.id)
+                    val isPlaying = (activeSession != null && !activeSession.isPaused) ||
+                        (playbackState is PlaybackState.Playing && playbackState.macroId == macro.id)
                     MacroListItem(
                         macro = macro,
                         isPlaying = isPlaying,
+                        isPaused = isPaused,
                         onPlayOrStop = { onPlayOrStopMacro(macro) },
+                        onPauseOrResume = {
+                            if (isPaused) onResumeMacro(macro.id) else onPauseMacro(macro.id)
+                        },
                         onEdit = { onEditMacro(macro.id) },
                         onRename = { macroToRename = macro },
                         onDuplicate = { onDuplicateMacro(macro.id) },
@@ -652,7 +779,7 @@ private fun QuickAccessTile(
             text = subtitle,
             style = MaterialTheme.typography.labelMedium,
             color = if (highlight) BrightPurple else TextMuted,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
     }

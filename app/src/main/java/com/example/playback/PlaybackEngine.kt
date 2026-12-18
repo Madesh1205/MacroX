@@ -8,6 +8,7 @@ import com.example.accessibility.GestureDispatchOutcome
 import com.example.model.MacroData
 import com.example.model.RepeatMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +35,8 @@ data class ActiveMacroPlayback(
     val speedMultiplier: Float,
     val currentBatchIndex: Int,
     val totalBatches: Int,
-    val turboZeroGap: Boolean = false
+    val turboZeroGap: Boolean = false,
+    val isPaused: Boolean = false
 )
 
 sealed class PlaybackState {
@@ -44,6 +46,17 @@ sealed class PlaybackState {
         val macroName: String,
         val currentIteration: Int,
         val totalIterations: Int?, // null for INFINITE
+        val speedMultiplier: Float,
+        val currentBatchIndex: Int,
+        val totalBatches: Int,
+        val turboZeroGap: Boolean = false
+    ) : PlaybackState()
+
+    data class Paused(
+        val macroId: Long,
+        val macroName: String,
+        val currentIteration: Int,
+        val totalIterations: Int?,
         val speedMultiplier: Float,
         val currentBatchIndex: Int,
         val totalBatches: Int,
@@ -167,7 +180,9 @@ class PlaybackEngine(
         val sessionId: Long,
         val gestureIdPrefix: String,
         var job: Job? = null,
-        var snapshot: ActiveMacroPlayback
+        var snapshot: ActiveMacroPlayback,
+        var paused: Boolean = false,
+        var resumeGate: CompletableDeferred<Unit>? = null
     )
 
     private val scope = CoroutineScope(SupervisorJob() + coroutineDispatcher)
@@ -181,8 +196,15 @@ class PlaybackEngine(
     private val _activePlaybacks = MutableStateFlow<Map<Long, ActiveMacroPlayback>>(emptyMap())
     val activePlaybacks: StateFlow<Map<Long, ActiveMacroPlayback>> = _activePlaybacks.asStateFlow()
 
+    private val _lastErrorMessage = MutableStateFlow<String?>(null)
+    val lastErrorMessage: StateFlow<String?> = _lastErrorMessage.asStateFlow()
+
     fun isPlayingMacro(macroId: Long): Boolean = synchronized(playbackLock) {
         runningSessions.containsKey(macroId)
+    }
+
+    fun isPausedMacro(macroId: Long): Boolean = synchronized(playbackLock) {
+        runningSessions[macroId]?.paused == true
     }
 
     fun isPlayingAny(): Boolean = synchronized(playbackLock) {
@@ -299,11 +321,49 @@ class PlaybackEngine(
         stopMacroLocked(macroId)
     }
 
+    fun pauseMacro(macroId: Long): Boolean = synchronized(playbackLock) {
+        pauseMacroLocked(macroId)
+    }
+
+    fun resumeMacro(macroId: Long): Boolean = synchronized(playbackLock) {
+        resumeMacroLocked(macroId)
+    }
+
+    fun pauseAll(): Int = synchronized(playbackLock) {
+        var count = 0
+        runningSessions.keys.toList().forEach { id ->
+            if (pauseMacroLocked(id)) count++
+        }
+        count
+    }
+
+    fun resumeAll(): Int = synchronized(playbackLock) {
+        var count = 0
+        runningSessions.keys.toList().forEach { id ->
+            if (resumeMacroLocked(id)) count++
+        }
+        count
+    }
+
     fun stopAll() {
         synchronized(playbackLock) {
             stopAllLocked()
         }
         safeLogInfo("Playback stopped (STOP ALL)")
+    }
+
+    fun notifyInterrupted(macroName: String, reason: String) {
+        val safeReason = com.example.util.MacroFormatters.scrubDiagnosticsText(reason)
+            ?: "Playback was interrupted."
+        synchronized(playbackLock) {
+            _lastErrorMessage.value = safeReason
+            if (runningSessions.isEmpty()) {
+                _state.value = PlaybackState.Interrupted(
+                    macroName = macroName.ifBlank { "Macro" },
+                    reason = safeReason
+                )
+            }
+        }
     }
 
     fun clearMessageState() {
@@ -334,10 +394,10 @@ class PlaybackEngine(
         }
 
         if (!dispatcher.isConnected()) {
+            val errMsg = "Accessibility Service is not active. Enable MacroX Gesture Engine in Android Settings."
+            _lastErrorMessage.value = errMsg
             if (runningSessions.isEmpty()) {
-                _state.value = PlaybackState.Error(
-                    "Accessibility Service is not active. Enable MacroX Gesture Engine in Android Settings."
-                )
+                _state.value = PlaybackState.Error(errMsg)
             }
             return false
         }
@@ -445,15 +505,21 @@ class PlaybackEngine(
                 currentCoroutineIsActive(session) &&
                 (totalIterations == null || iteration < totalIterations)
             ) {
+                awaitResumeIfPaused(session)
+                if (!currentCoroutineIsActive(session)) break
+
                 if (!dispatcher.isConnected()) {
                     terminalState = PlaybackState.Error("Accessibility Service disconnected.")
                     return
                 }
 
                 iteration++
-                for ((batchIdx, batch) in plan.batches.withIndex()) {
+                var batchIdx = 0
+                while (batchIdx < plan.batches.size && currentCoroutineIsActive(session)) {
+                    awaitResumeIfPaused(session)
                     if (!currentCoroutineIsActive(session)) break
 
+                    val batch = plan.batches[batchIdx]
                     updateSessionProgress(
                         session = session,
                         iteration = iteration,
@@ -467,6 +533,7 @@ class PlaybackEngine(
                     if (batch.delayBeforeBatchMs > 0L) {
                         delay(batch.delayBeforeBatchMs)
                     }
+                    awaitResumeIfPaused(session)
                     if (!currentCoroutineIsActive(session)) break
 
                     if (!dispatcher.isConnected()) {
@@ -478,12 +545,17 @@ class PlaybackEngine(
                     when (val outcome = dispatcher.dispatchBatch(batch, gestureId)) {
                         GestureDispatchOutcome.Completed -> {
                             consecutiveScreenHoldCancels = 0
+                            batchIdx++
                         }
                         GestureDispatchOutcome.Cancelled -> {
                             if (!isSessionCurrent(session)) {
                                 // Stopped explicitly by user/service — do not surface Interrupted
                                 terminalState = PlaybackState.Idle
                                 return
+                            }
+                            if (isSessionPaused(session)) {
+                                awaitResumeIfPaused(session)
+                                continue
                             }
                             if (repeatMode == RepeatMode.HOLD_TO_REPEAT && fromScreenTouchHold) {
                                 consecutiveScreenHoldCancels++
@@ -517,13 +589,13 @@ class PlaybackEngine(
                                 terminalState = PlaybackState.Idle
                                 return
                             }
-                            safeLogError("Gesture dispatch failed: ${outcome.reason}", null)
-                            terminalState = PlaybackState.Error(outcome.reason)
+                            val scrubbedReason = com.example.util.MacroFormatters.scrubDiagnosticsText(outcome.reason)
+                                ?: "Gesture dispatch failed."
+                            safeLogError("Gesture dispatch failed: $scrubbedReason", null)
+                            terminalState = PlaybackState.Error(scrubbedReason)
                             return
                         }
                     }
-
-                    if (!currentCoroutineIsActive(session)) break
                 }
 
                 if (
@@ -535,20 +607,72 @@ class PlaybackEngine(
                     } else {
                         delay(STANDARD_LOOP_GAP_MS)
                     }
+                    awaitResumeIfPaused(session)
                 }
             }
         } catch (_: CancellationException) {
             terminalState = PlaybackState.Idle
         } catch (e: Exception) {
-            safeLogError("Playback error", e)
-            terminalState = PlaybackState.Error(e.message ?: "Unexpected playback error.")
+            val scrubbed = com.example.util.MacroFormatters.scrubDiagnosticsText(e.message)
+                ?: e.javaClass.simpleName
+            safeLogError("Playback error: $scrubbed", null)
+            terminalState = PlaybackState.Error(scrubbed)
         } finally {
             finishSession(session, terminalState)
         }
     }
 
+    private suspend fun awaitResumeIfPaused(session: RunningMacroSession) {
+        while (currentCoroutineIsActive(session)) {
+            val gate = synchronized(playbackLock) {
+                val current = runningSessions[session.macroId]
+                if (current != null && current.sessionId == session.sessionId && current.paused) {
+                    current.resumeGate ?: CompletableDeferred<Unit>().also { current.resumeGate = it }
+                } else {
+                    null
+                }
+            } ?: return
+            gate.await()
+        }
+    }
+
+    private fun isSessionPaused(session: RunningMacroSession): Boolean = synchronized(playbackLock) {
+        val current = runningSessions[session.macroId]
+        current != null && current.sessionId == session.sessionId && current.paused
+    }
+
+    private fun pauseMacroLocked(macroId: Long): Boolean {
+        val session = runningSessions[macroId] ?: return false
+        if (session.paused) return false
+        session.paused = true
+        if (session.resumeGate == null) {
+            session.resumeGate = CompletableDeferred()
+        }
+        session.snapshot = session.snapshot.copy(isPaused = true)
+        dispatcher.onCancelMacro(macroId, session.gestureIdPrefix)
+        publishStateLocked(preferredState = session.snapshot.toPlaybackState())
+        safeLogInfo("Paused macro playback id=$macroId (${session.macroName})")
+        return true
+    }
+
+    private fun resumeMacroLocked(macroId: Long): Boolean {
+        val session = runningSessions[macroId] ?: return false
+        if (!session.paused) return false
+        session.paused = false
+        val gate = session.resumeGate
+        session.resumeGate = null
+        session.snapshot = session.snapshot.copy(isPaused = false)
+        gate?.complete(Unit)
+        publishStateLocked(preferredState = session.snapshot.toPlaybackState())
+        safeLogInfo("Resumed macro playback id=$macroId (${session.macroName})")
+        return true
+    }
+
     private fun stopMacroLocked(macroId: Long): Boolean {
         val session = runningSessions.remove(macroId) ?: return false
+        session.paused = false
+        session.resumeGate?.cancel()
+        session.resumeGate = null
         session.job?.cancel()
         session.job = null
         dispatcher.onCancelMacro(macroId, session.gestureIdPrefix)
@@ -561,6 +685,9 @@ class PlaybackEngine(
         val sessions = runningSessions.values.toList()
         runningSessions.clear()
         sessions.forEach { s ->
+            s.paused = false
+            s.resumeGate?.cancel()
+            s.resumeGate = null
             s.job?.cancel()
             s.job = null
         }
@@ -595,10 +722,11 @@ class PlaybackEngine(
                 speedMultiplier = speed,
                 currentBatchIndex = batchIndex,
                 totalBatches = totalBatches,
-                turboZeroGap = turboZeroGap
+                turboZeroGap = turboZeroGap,
+                isPaused = current.paused
             )
             current.snapshot = updated
-            publishStateLocked(preferredState = updated.toPlayingState())
+            publishStateLocked(preferredState = updated.toPlaybackState())
         }
     }
 
@@ -608,7 +736,20 @@ class PlaybackEngine(
             if (current == null || current.sessionId != session.sessionId) {
                 return
             }
+            session.resumeGate?.cancel()
+            session.resumeGate = null
             runningSessions.remove(session.macroId)
+            when (terminalState) {
+                is PlaybackState.Error -> {
+                    _lastErrorMessage.value = com.example.util.MacroFormatters
+                        .scrubDiagnosticsText(terminalState.message)
+                }
+                is PlaybackState.Interrupted -> {
+                    _lastErrorMessage.value = com.example.util.MacroFormatters
+                        .scrubDiagnosticsText(terminalState.reason)
+                }
+                else -> Unit
+            }
             publishStateLocked(preferredState = if (runningSessions.isEmpty()) terminalState else null)
         }
     }
@@ -622,10 +763,35 @@ class PlaybackEngine(
 
         _state.value = when {
             runningSessions.isEmpty() -> preferredState ?: PlaybackState.Idle
-            preferredState is PlaybackState.Playing -> preferredState
-            else -> runningSessions.values.last().snapshot.toPlayingState()
+            preferredState is PlaybackState.Playing || preferredState is PlaybackState.Paused -> preferredState
+            else -> runningSessions.values.last().snapshot.toPlaybackState()
         }
     }
+
+    private fun ActiveMacroPlayback.toPlaybackState(): PlaybackState =
+        if (isPaused) {
+            PlaybackState.Paused(
+                macroId = macroId,
+                macroName = macroName,
+                currentIteration = currentIteration,
+                totalIterations = totalIterations,
+                speedMultiplier = speedMultiplier,
+                currentBatchIndex = currentBatchIndex,
+                totalBatches = totalBatches,
+                turboZeroGap = turboZeroGap
+            )
+        } else {
+            PlaybackState.Playing(
+                macroId = macroId,
+                macroName = macroName,
+                currentIteration = currentIteration,
+                totalIterations = totalIterations,
+                speedMultiplier = speedMultiplier,
+                currentBatchIndex = currentBatchIndex,
+                totalBatches = totalBatches,
+                turboZeroGap = turboZeroGap
+            )
+        }
 
     private fun ActiveMacroPlayback.toPlayingState(): PlaybackState.Playing = PlaybackState.Playing(
         macroId = macroId,
@@ -647,7 +813,10 @@ class PlaybackEngine(
     }
 
     private fun safeLogError(msg: String, t: Throwable?) {
-        runCatching { Log.e(TAG, msg, t) }
+        val cleanMsg = com.example.util.MacroFormatters.scrubDiagnosticsText(msg) ?: "Playback error"
+        val cleanDetail = t?.message?.let { com.example.util.MacroFormatters.scrubDiagnosticsText(it) }
+        val logText = if (!cleanDetail.isNullOrBlank()) "$cleanMsg ($cleanDetail)" else cleanMsg
+        runCatching { Log.e(TAG, logText) }
     }
 
     companion object {

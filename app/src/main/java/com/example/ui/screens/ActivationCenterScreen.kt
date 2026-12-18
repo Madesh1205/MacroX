@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -205,7 +206,7 @@ fun ActivationCenterScreen(
                         IconButton(
                             onClick = onOpenHelp,
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(48.dp)
                                 .testTag("activate_help_button")
                         ) {
                             Icon(
@@ -1166,7 +1167,7 @@ fun DirectStatePill(
         shape = RoundedCornerShape(50),
         color = color.copy(alpha = 0.14f),
         border = BorderStroke(1.dp, color.copy(alpha = 0.45f)),
-        modifier = modifier
+        modifier = modifier.wrapContentWidth(unbounded = true)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -1182,7 +1183,9 @@ fun DirectStatePill(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = color
+                color = color,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }

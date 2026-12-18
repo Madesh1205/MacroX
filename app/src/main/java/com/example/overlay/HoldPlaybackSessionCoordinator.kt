@@ -67,6 +67,15 @@ class HoldPlaybackSessionCoordinator(
         return ownedMacroId
     }
 
+    fun onFloatingButtonHoldStoppedByEngine(buttonId: Long) {
+        activeButtonHoldMacroIds.remove(buttonId)
+        val hwOwner = activeHardwareMonitorOwner
+        if (hwOwner is HardwareHoldOwner.FloatingButton && hwOwner.buttonId == buttonId) {
+            activeHardwareMonitorOwner = null
+            activeHardwareMonitorSeq = null
+        }
+    }
+
     fun onDockHoldStarted(macroId: Long) {
         activeDockHoldMacroId = macroId
     }
@@ -84,6 +93,14 @@ class HoldPlaybackSessionCoordinator(
         return ownedMacroId
     }
 
+    fun onDockHoldStoppedByEngine() {
+        activeDockHoldMacroId = null
+        if (activeHardwareMonitorOwner is HardwareHoldOwner.DockPlay) {
+            activeHardwareMonitorOwner = null
+            activeHardwareMonitorSeq = null
+        }
+    }
+
     fun onVolumeUpHoldStarted(macroId: Long) {
         activeVolumeUpHoldMacroId = macroId
     }
@@ -95,6 +112,26 @@ class HoldPlaybackSessionCoordinator(
             playbackEngine.stopMacro(ownedMacroId)
         }
         return ownedMacroId
+    }
+
+    fun onVolumeUpHoldStoppedByEngine() {
+        activeVolumeUpHoldMacroId = null
+    }
+
+    fun findOrphanedHeldButtons(activeMacroIds: Set<Long>): List<Long> {
+        return activeButtonHoldMacroIds.entries
+            .filter { (_, macroId) -> macroId !in activeMacroIds }
+            .map { it.key }
+    }
+
+    fun isDockHoldOrphaned(activeMacroIds: Set<Long>): Boolean {
+        val macroId = activeDockHoldMacroId ?: return false
+        return macroId !in activeMacroIds
+    }
+
+    fun isVolumeUpHoldOrphaned(activeMacroIds: Set<Long>): Boolean {
+        val macroId = activeVolumeUpHoldMacroId ?: return false
+        return macroId !in activeMacroIds
     }
 
     /**

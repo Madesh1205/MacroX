@@ -15,6 +15,9 @@ data class ScreenBox(
     val right: Int,
     val bottom: Int
 ) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+
     fun overlaps(other: ScreenBox, paddingPx: Int = 0): Boolean {
         return left - paddingPx < other.right &&
             right + paddingPx > other.left &&
@@ -63,6 +66,46 @@ object AutoButtonPlacementPlanner {
         if (macro.id <= 0L) return null
         if (hasButtonForMacro(existingButtons, macro.id)) return null
 
+        val (chosenX, chosenY) = planCoordinatesAvoidingBoxes(
+            existingButtons = existingButtons,
+            settings = settings,
+            screenWidthPx = screenWidthPx,
+            screenHeightPx = screenHeightPx,
+            buttonSizePx = buttonSizePx,
+            dockBox = dockBox,
+            safeMarginPx = safeMarginPx,
+            topSafeInsetPx = topSafeInsetPx,
+            bottomSafeInsetPx = bottomSafeInsetPx,
+            buttonGapPx = buttonGapPx
+        )
+
+        return FloatingButtonConfig(
+            id = 0L,
+            macroId = macro.id,
+            label = deriveShortLabel(macro.name, existingButtons.size + 1),
+            colorArgb = settings.defaultButtonColorArgb,
+            sizeDp = settings.defaultButtonSizeDp.coerceIn(48, 88),
+            alpha = settings.defaultButtonAlpha.coerceIn(0.30f, 1.0f),
+            posX = chosenX,
+            posY = chosenY,
+            isEnabled = true,
+            triggerMode = com.example.model.FloatingButtonTriggerMode.FOLLOW_MACRO
+        )
+    }
+
+    fun planCoordinatesAvoidingBoxes(
+        existingButtons: List<FloatingButtonConfig>,
+        settings: AppSettings,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        buttonSizePx: Int,
+        dockBox: ScreenBox? = null,
+        safeMarginPx: Int = 24,
+        topSafeInsetPx: Int = 110,
+        bottomSafeInsetPx: Int = 140,
+        buttonGapPx: Int = 20,
+        fallbackIndex: Int = existingButtons.size
+    ): Pair<Int, Int> {
         val safeW = screenWidthPx.coerceAtLeast(buttonSizePx + safeMarginPx * 2)
         val safeH = screenHeightPx.coerceAtLeast(buttonSizePx + topSafeInsetPx + bottomSafeInsetPx)
         val minX = safeMarginPx.coerceAtLeast(0)
@@ -73,14 +116,12 @@ object AutoButtonPlacementPlanner {
         val occupiedBoxes = buildList {
             if (dockBox != null) add(dockBox)
             existingButtons.forEach { btn ->
-                // Approximate each existing button box using the current scale or default size
                 val approxSize = buttonSizePx.coerceAtLeast(48)
                 add(ScreenBox(btn.posX, btn.posY, btn.posX + approxSize, btn.posY + approxSize))
             }
         }
 
         val step = (buttonSizePx + buttonGapPx).coerceAtLeast(64)
-        // Prefer spawning on the edge opposite the dock so trigger buttons don't crowd the dock
         val columnXs = buildList {
             if (settings.dockEdge == DockEdge.LEFT) {
                 var x = maxX
@@ -125,24 +166,12 @@ object AutoButtonPlacementPlanner {
         }
 
         if (!foundClearSpot) {
-            // Deterministic clamped stagger fallback if screen is crowded
-            val idx = existingButtons.size
-            val col = idx % columnXs.size
-            val row = (idx / columnXs.size) % rowYs.size
+            val col = fallbackIndex % columnXs.size
+            val row = (fallbackIndex / columnXs.size) % rowYs.size
             chosenX = columnXs[col].coerceIn(minX, maxX)
             chosenY = rowYs[row].coerceIn(minY, maxY)
         }
 
-        return FloatingButtonConfig(
-            id = 0L,
-            macroId = macro.id,
-            label = deriveShortLabel(macro.name, existingButtons.size + 1),
-            colorArgb = settings.defaultButtonColorArgb,
-            sizeDp = settings.defaultButtonSizeDp.coerceIn(48, 88),
-            alpha = settings.defaultButtonAlpha.coerceIn(0.30f, 1.0f),
-            posX = chosenX.coerceIn(minX, maxX),
-            posY = chosenY.coerceIn(minY, maxY),
-            isEnabled = true
-        )
+        return chosenX.coerceIn(minX, maxX) to chosenY.coerceIn(minY, maxY)
     }
 }

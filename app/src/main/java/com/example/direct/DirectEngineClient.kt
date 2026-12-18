@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedWriter
@@ -73,6 +75,8 @@ class DirectEngineClient(
     )
 
     private val captureSocketRef = AtomicReference<Socket?>(null)
+    private val captureMutex = Mutex()
+    private val captureGeneration = AtomicLong(0L)
     private val activeInjectCalls = ConcurrentHashMap<Long, ActiveInjectCall>()
     private val injectCallSeq = AtomicLong(0L)
     private val activeInjectCount = AtomicInteger(0)
@@ -177,7 +181,9 @@ class DirectEngineClient(
         withContext(ioDispatcher) {
             heartbeatJob?.cancel()
             heartbeatJob = null
-            stopCaptureInternal(notifyHelper = true)
+            captureMutex.withLock {
+                stopCaptureInternalLocked(notifyHelper = true)
+            }
 
             val token = activeToken
             val port = activePort
@@ -263,98 +269,114 @@ class DirectEngineClient(
         onFrame: (DirectTouchEventFrame) -> Unit,
         onDisconnected: (String) -> Unit
     ): Result<Unit> = withContext(ioDispatcher) {
-        val token = activeToken
-        if (token == null || !_status.value.isActive) {
-            return@withContext Result.failure(IllegalStateException("Direct Helper is not active."))
-        }
-
-        stopCaptureInternal(notifyHelper = true)
-
-        try {
-            val socket = Socket()
-            socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress("127.0.0.1", activePort), 3_000)
-            socket.soTimeout = 3_000
-
-            val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
-            val input = BufferedInputStream(socket.getInputStream(), 4096)
-            val req = DirectIpcProtocol.encodeStartCaptureRequest(
-                token = token,
-                displayWidth = displayWidth,
-                displayHeight = displayHeight,
-                displayRotation = displayRotation
-            )
-            writer.write(req)
-            writer.newLine()
-            writer.flush()
-
-            val ackLine = when (val res = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
-                is BoundedLineResult.Line -> res.text
-                else -> null
-            }
-            val ack = DirectIpcProtocol.parseResponse(ackLine)
-            if (ack == null || !ack.isOk) {
-                runCatching { socket.close() }
-                val reason = ack?.reason ?: "Direct Helper rejected START_CAPTURE."
-                return@withContext Result.failure(IllegalStateException(reason))
+        captureMutex.withLock {
+            val token = activeToken
+            if (token == null || !_status.value.isActive) {
+                return@withLock Result.failure(IllegalStateException("Direct Helper is not active."))
             }
 
-            socket.soTimeout = 0 // Streaming mode
-            captureSocketRef.set(socket)
-            _status.update { it.copy(isCapturing = true) }
+            stopCaptureInternalLocked(notifyHelper = true)
+            val myGen = captureGeneration.incrementAndGet()
+            var socket: Socket? = null
 
-            captureReaderJob = scope.launch {
-                var streamEndedCleanlyByError = false
-                try {
-                    while (isActive && !socket.isClosed) {
-                        val line = when (val res = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
-                            is BoundedLineResult.Line -> res.text
-                            BoundedLineResult.TooLarge -> {
-                                streamEndedCleanlyByError = true
-                                onDisconnected("Oversized frame received on Direct capture stream.")
-                                break
-                            }
-                            BoundedLineResult.Eof -> null
-                        }
-                        if (line == null) {
-                            // H2 FIX: Unexpected EOF while socket is still registered as active capture
-                            if (captureSocketRef.get() === socket) {
-                                val reason = "Direct passive capture stream closed unexpectedly."
-                                onDisconnected(reason)
-                                handleUnexpectedDisconnect(reason)
-                            }
-                            break
-                        }
-                        val frame = DirectIpcProtocol.decodeTouchFrameEvent(line)
-                        if (frame != null) {
-                            onFrame(frame)
-                        } else {
-                            val resp = DirectIpcProtocol.parseResponse(line)
-                            if (resp != null && resp.isError) {
-                                streamEndedCleanlyByError = true
-                                val err = resp.reason ?: "Passive capture stream error."
-                                onDisconnected(err)
-                                break
-                            }
-                        }
-                    }
-                } catch (_: Throwable) {
-                    if (!streamEndedCleanlyByError && captureSocketRef.get() === socket) {
-                        onDisconnected("Direct passive capture connection lost.")
-                        handleUnexpectedDisconnect("Direct Helper disconnected during recording.")
-                    }
-                } finally {
-                    if (captureSocketRef.compareAndSet(socket, null)) {
-                        _status.update { it.copy(isCapturing = false) }
-                    }
-                    runCatching { socket.close() }
+            try {
+                val createdSocket = Socket()
+                socket = createdSocket
+                createdSocket.tcpNoDelay = true
+                createdSocket.connect(InetSocketAddress("127.0.0.1", activePort), 3_000)
+                createdSocket.soTimeout = 3_000
+
+                val writer = BufferedWriter(OutputStreamWriter(createdSocket.getOutputStream(), Charsets.UTF_8))
+                val input = BufferedInputStream(createdSocket.getInputStream(), 4096)
+                val req = DirectIpcProtocol.encodeStartCaptureRequest(
+                    token = token,
+                    displayWidth = displayWidth,
+                    displayHeight = displayHeight,
+                    displayRotation = displayRotation
+                )
+                writer.write(req)
+                writer.newLine()
+                writer.flush()
+
+                val ackLine = when (val res = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
+                    is BoundedLineResult.Line -> res.text
+                    else -> null
                 }
-            }
+                val ack = DirectIpcProtocol.parseResponse(ackLine)
+                if (ack == null || !ack.isOk) {
+                    runCatching { createdSocket.close() }
+                    val reason = ack?.reason ?: "Direct Helper rejected START_CAPTURE."
+                    return@withLock Result.failure(IllegalStateException(reason))
+                }
 
-            Result.success(Unit)
-        } catch (e: Throwable) {
-            handleUnexpectedDisconnect("Failed to open Direct passive capture stream.")
-            Result.failure(e)
+                createdSocket.soTimeout = 0 // Streaming mode
+                captureSocketRef.set(createdSocket)
+                _status.update { it.copy(isCapturing = true) }
+
+                captureReaderJob = scope.launch {
+                    var streamEndedCleanlyByError = false
+                    try {
+                        while (isActive && !createdSocket.isClosed && captureGeneration.get() == myGen) {
+                            val line = when (val res = DirectIpcProtocol.readBoundedLine(input, DirectIpcProtocol.MAX_FRAME_BYTES)) {
+                                is BoundedLineResult.Line -> res.text
+                                BoundedLineResult.TooLarge -> {
+                                    streamEndedCleanlyByError = true
+                                    if (captureGeneration.get() == myGen && captureSocketRef.get() === createdSocket) {
+                                        onDisconnected("Oversized frame received on Direct capture stream.")
+                                    }
+                                    break
+                                }
+                                BoundedLineResult.Eof -> null
+                            }
+                            if (line == null) {
+                                // H2 FIX: Unexpected EOF while socket is still registered as active capture
+                                if (captureGeneration.get() == myGen && captureSocketRef.get() === createdSocket) {
+                                    val reason = "Direct passive capture stream closed unexpectedly."
+                                    onDisconnected(reason)
+                                    handleUnexpectedDisconnect(reason)
+                                }
+                                break
+                            }
+                            val frame = DirectIpcProtocol.decodeTouchFrameEvent(line)
+                            if (frame != null) {
+                                onFrame(frame)
+                            } else {
+                                val resp = DirectIpcProtocol.parseResponse(line)
+                                if (resp != null && resp.isError) {
+                                    streamEndedCleanlyByError = true
+                                    val err = resp.reason ?: "Passive capture stream error."
+                                    if (captureGeneration.get() == myGen && captureSocketRef.get() === createdSocket) {
+                                        onDisconnected(err)
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        if (!streamEndedCleanlyByError &&
+                            captureGeneration.get() == myGen &&
+                            captureSocketRef.get() === createdSocket
+                        ) {
+                            onDisconnected("Direct passive capture connection lost.")
+                            handleUnexpectedDisconnect("Direct Helper disconnected during recording.")
+                        }
+                    } finally {
+                        if (captureSocketRef.compareAndSet(createdSocket, null)) {
+                            _status.update { it.copy(isCapturing = false) }
+                        }
+                        runCatching { createdSocket.close() }
+                    }
+                }
+
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                runCatching { socket?.close() }
+                throw ce
+            } catch (e: Throwable) {
+                runCatching { socket?.close() }
+                handleUnexpectedDisconnect("Failed to open Direct passive capture stream.")
+                Result.failure(e)
+            }
         }
     }
 
@@ -386,7 +408,9 @@ class DirectEngineClient(
     }
 
     override suspend fun stopCapture(): Result<Unit> = withContext(ioDispatcher) {
-        stopCaptureInternal(notifyHelper = true)
+        captureMutex.withLock {
+            stopCaptureInternalLocked(notifyHelper = true)
+        }
         Result.success(Unit)
     }
 
@@ -485,9 +509,11 @@ class DirectEngineClient(
             if (callEntry.cancelledByClient.get() || !isActive) {
                 return@withContext GestureDispatchOutcome.Cancelled
             }
-            handleUnexpectedDisconnect("Direct injection error: ${e.message}")
+            val safeDetail = com.example.util.MacroFormatters.scrubDiagnosticsText(e.message)
+                ?: "Direct injection failed."
+            handleUnexpectedDisconnect("Direct injection error: $safeDetail")
             GestureDispatchOutcome.Failed(
-                reason = e.message ?: "Direct injection failed.",
+                reason = safeDetail,
                 partiallyDispatched = true
             )
         } finally {
@@ -547,7 +573,8 @@ class DirectEngineClient(
         }
     }
 
-    private fun stopCaptureInternal(notifyHelper: Boolean) {
+    private fun stopCaptureInternalLocked(notifyHelper: Boolean) {
+        captureGeneration.incrementAndGet()
         captureReaderJob?.cancel()
         captureReaderJob = null
         captureSocketRef.getAndSet(null)?.let { sock ->
@@ -570,6 +597,7 @@ class DirectEngineClient(
         val wasActive = _status.value.isActive
         heartbeatJob?.cancel()
         heartbeatJob = null
+        captureGeneration.incrementAndGet()
         captureReaderJob?.cancel()
         captureReaderJob = null
         captureSocketRef.getAndSet(null)?.let { runCatching { it.close() } }
@@ -662,7 +690,8 @@ class DirectEngineClient(
     }
 
     private fun safeLogWarn(msg: String) {
-        runCatching { Log.w(TAG, msg) }
+        val clean = com.example.util.MacroFormatters.scrubDiagnosticsText(msg) ?: "Direct engine warning"
+        runCatching { Log.w(TAG, clean) }
     }
 
     companion object {

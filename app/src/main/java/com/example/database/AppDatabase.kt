@@ -8,13 +8,14 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [MacroEntity::class, FloatingButtonEntity::class],
-    version = 2,
+    entities = [MacroEntity::class, FloatingButtonEntity::class, GameProfileEntity::class],
+    version = 3,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun macroDao(): MacroDao
     abstract fun floatingButtonDao(): FloatingButtonDao
+    abstract fun gameProfileDao(): GameProfileDao
 
     companion object {
         const val DATABASE_NAME = "game_macro_database.db"
@@ -36,7 +37,41 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+        /**
+         * Explicit data-preserving migration from v2 to v3:
+         * 1. Adds `triggerMode` column to `floating_buttons` defaulting to `FOLLOW_MACRO`.
+         * 2. Creates `game_profiles` table + active index without touching existing macros or buttons.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `floating_buttons` ADD COLUMN `triggerMode` TEXT NOT NULL DEFAULT 'FOLLOW_MACRO'"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `game_profiles` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `assignedMacroIdsJson` TEXT NOT NULL,
+                        `buttonSnapshotsJson` TEXT NOT NULL,
+                        `defaultSpeed` REAL NOT NULL,
+                        `repeatMode` TEXT NOT NULL,
+                        `repeatCount` INTEGER NOT NULL,
+                        `turboZeroGapEnabled` INTEGER NOT NULL,
+                        `isActive` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `lastActivatedAt` INTEGER
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_game_profiles_isActive` ON `game_profiles` (`isActive`)"
+                )
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
 
         @Volatile
         private var INSTANCE: AppDatabase? = null

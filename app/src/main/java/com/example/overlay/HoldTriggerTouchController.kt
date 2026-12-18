@@ -33,17 +33,22 @@ class HoldTriggerTouchController(
     private val onDragFinished: () -> Unit = {},
     private val onVisualHoldChanged: (isHolding: Boolean) -> Unit = {},
     private val shouldIgnoreActionCancelWhileHolding: () -> Boolean = { false },
-    private val onPressDown: () -> Unit = {}
+    private val onPressDown: () -> Unit = {},
+    private val onPressEndedWithoutHold: () -> Unit = {}
 ) {
     private var startX: Float = 0f
     private var startY: Float = 0f
     private var isPressed: Boolean = false
     private var isDragging: Boolean = false
     private var holdModeCapturedOnDown: Boolean = false
+    private var awaitingHardwareAfterViewCancel: Boolean = false
     private var pendingHoldJob: Job? = null
 
     var isHoldActive: Boolean = false
         private set
+
+    val isAwaitingHardwareAfterViewCancel: Boolean
+        get() = awaitingHardwareAfterViewCancel
 
     fun onActionDown(rawX: Float, rawY: Float) {
         cancelPendingHold()
@@ -55,6 +60,7 @@ class HoldTriggerTouchController(
         startY = rawY
         isPressed = true
         isDragging = false
+        awaitingHardwareAfterViewCancel = false
         holdModeCapturedOnDown = isHoldModeEnabled()
         onPressDown()
 
@@ -64,7 +70,7 @@ class HoldTriggerTouchController(
             } else {
                 pendingHoldJob = scope.launch {
                     delay(holdStartDelayMs)
-                    if (isPressed && !isDragging && !isHoldActive) {
+                    if ((isPressed || awaitingHardwareAfterViewCancel) && !isDragging && !isHoldActive) {
                         startActiveHold()
                     }
                 }
@@ -83,9 +89,13 @@ class HoldTriggerTouchController(
 
         if (isDraggable && !isDragging && exceededSlop) {
             // Dragging cancels any pending hold timer so drag gestures never trigger playback
+            val wasHoldActive = isHoldActive
             cancelPendingHold()
+            awaitingHardwareAfterViewCancel = false
             if (isHoldActive) {
                 stopActiveHold()
+            } else if (holdModeCapturedOnDown && !wasHoldActive) {
+                onPressEndedWithoutHold()
             }
             isDragging = true
             onDragStart()
@@ -97,8 +107,9 @@ class HoldTriggerTouchController(
     }
 
     fun onActionUp() {
-        if (!isPressed) return
+        if (!isPressed && !awaitingHardwareAfterViewCancel) return
         isPressed = false
+        awaitingHardwareAfterViewCancel = false
         cancelPendingHold()
 
         when {
@@ -112,18 +123,27 @@ class HoldTriggerTouchController(
             !holdModeCapturedOnDown -> {
                 onTap()
             }
-            // In hold mode, lifting before holdStartDelayMs cleanly does nothing (no stuck playback)
+            else -> {
+                // In hold mode, lifting before holdStartDelayMs cleanly does nothing (no stuck playback)
+                onPressEndedWithoutHold()
+            }
         }
     }
 
     fun onActionCancel() {
         // In Direct Mode, injecting synthetic touches causes Android's InputDispatcher to send
         // ACTION_CANCEL to the held overlay button even though the user's physical finger is still
-        // down. When the hardware /dev/input/eventX release monitor is active, preserve the hold
-        // until the hardware monitor signals actual physical finger release (via onExternalCancel).
-        if (isHoldActive && shouldIgnoreActionCancelWhileHolding()) {
+        // down. When the hardware /dev/input/eventX release monitor is active or starting, preserve
+        // both an already-active hold AND an in-flight drag-disambiguation pending hold until the
+        // hardware monitor signals physical finger release (via onExternalCancel).
+        val canPreserveViaHardware =
+            holdModeCapturedOnDown &&
+                !isDragging &&
+                (isHoldActive || (isPressed && pendingHoldJob != null)) &&
+                shouldIgnoreActionCancelWhileHolding()
+        if (canPreserveViaHardware) {
             isPressed = false
-            cancelPendingHold()
+            awaitingHardwareAfterViewCancel = true
             return
         }
         cancelInternal(finishDragIfActive = true)
@@ -138,10 +158,18 @@ class HoldTriggerTouchController(
     }
 
     private fun cancelInternal(finishDragIfActive: Boolean) {
+        val hadUnstartedHoldPress =
+            holdModeCapturedOnDown &&
+                !isHoldActive &&
+                !isDragging &&
+                (isPressed || awaitingHardwareAfterViewCancel || pendingHoldJob != null)
         isPressed = false
+        awaitingHardwareAfterViewCancel = false
         cancelPendingHold()
         if (isHoldActive) {
             stopActiveHold()
+        } else if (hadUnstartedHoldPress) {
+            onPressEndedWithoutHold()
         }
         if (isDragging) {
             isDragging = false

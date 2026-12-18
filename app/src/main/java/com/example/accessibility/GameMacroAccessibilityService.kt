@@ -450,7 +450,7 @@ class GameMacroAccessibilityService : AccessibilityService() {
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val app = application as? GameMacroApplication
-        val isPlaying = app?.container?.playbackEngine?.state?.value is com.example.playback.PlaybackState.Playing
+        val isPlaying = app?.container?.playbackEngine?.isPlayingAny() == true
         val isCapturing = AccessibilityServiceBridge.isMotionCaptureActive.value
         val isOverlayActive = com.example.overlay.OverlayServiceState.isMacroOverlayActive.value
         val isRecordingActive = com.example.overlay.OverlayServiceState.isRecordingOverlayActive.value
@@ -475,7 +475,6 @@ class GameMacroAccessibilityService : AccessibilityService() {
             },
             onVolumeUpHoldStop = {
                 Log.i(TAG, "Volume Up hold-to-repeat stopped on release")
-                app?.container?.playbackEngine?.stopAll()
                 AccessibilityServiceBridge.notifyVolumeUpHoldStop()
             }
         )

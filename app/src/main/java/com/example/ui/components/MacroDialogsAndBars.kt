@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.example.model.GestureStroke
 import com.example.model.GestureType
 import com.example.model.MacroData
+import com.example.util.MacroFormatters
 import com.example.ui.theme.BrightPurple
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ObsidianBg
@@ -253,7 +254,7 @@ fun SaveRecordedMacroDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Captured ${macro.strokes.size} gestures across ${macro.distinctFingerCount.coerceAtLeast(1)} finger track(s) · ${formatDuration(macro.totalDurationMs)}.",
+                    text = "Captured ${MacroFormatters.formatActionCount(macro.strokes.size)} across ${macro.distinctFingerCount.coerceAtLeast(1)} finger track(s) · ${MacroFormatters.formatDuration(macro.totalDurationMs)}.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
